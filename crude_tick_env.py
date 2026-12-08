@@ -13,16 +13,19 @@ import numpy as np
 import pandas as pd
 from gymnasium import spaces
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from crude_tick_policy import (
+    LONG,
     OBSERVATION_SIZE as TRADING_OBSERVATION_SIZE,
+    SHORT,
     TRAIL_ACTIVATION_POINTS,
     TRAIL_BREAKEVEN_BUFFER_POINTS,
     TRAILING_GAP_R_BOUNDS,
     EngineConfig,
     TickFeatureBuilder,
     TradeEngine,
+    map_action,
 )
 
 
@@ -573,10 +576,15 @@ class TradingRewardConfig:
     early_stop_penalty: float = 1.0  # losing stop-out before min_hold_ticks
     min_hold_ticks: int = 10
     expectancy_weight: float = 1.0  # end-of-episode bonus on mean R (>= 3 trades)
-    idle_penalty: float = 0.0002  # per flat tick, discourages never trading
+    idle_reward: float = 0.01  # per flat tick, favors waiting for a setup
+    idle_penalty: float = 0.0  # optional counterweight for callers that need it
+    entry_cost_penalty: float = 0.05  # one-time R cost when opening a position
     dead_chase_penalty: float = 0.01  # per sideways in-position tick
     dead_chase_lookback: int = 20
     dead_chase_band_atr: float = 0.15  # net move below this over the lookback = dead
+    loss_multiplier: float = 1.0
+    premature_exit_penalty: float = 0.0
+    take_profit_bonus: float = 0.0
 
     def __post_init__(self) -> None:
         for name, value in self.__dict__.items():
@@ -584,12 +592,18 @@ class TradingRewardConfig:
                 raise ValueError(f"{name} must be finite and non-negative")
         if self.target_rr <= 0:
             raise ValueError("target_rr must be positive")
+        if self.loss_multiplier < 1:
+            raise ValueError("loss_multiplier must be at least 1")
 
 
 def shape_trade_reward(event: dict[str, Any], config: TradingRewardConfig) -> float:
     """Reward for one closed trade: net R, plus >= target RR bonus, minus early stop-out."""
     pnl_r = float(event["pnl_r"])
-    reward = pnl_r
+    reward = pnl_r * config.loss_multiplier if pnl_r < 0 else pnl_r
+    if event["reason"] == "policy_exit":
+        reward -= config.premature_exit_penalty
+    if event["reason"] == "take_profit":
+        reward += config.take_profit_bonus
     if pnl_r >= config.target_rr:
         reward += config.target_bonus + config.extra_r_bonus * min(
             pnl_r - config.target_rr, 2.0
@@ -624,8 +638,13 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         engine_config: EngineConfig | None = None,
         reward_config: TradingRewardConfig | None = None,
         warmup_ticks: int = 5,
+        lock_until_sl_tp: bool = False,
+        ema_trend_filter: bool = False,
+        ema_min_sep_atr: float = 0.5,
     ):
         super().__init__()
+        if not math.isfinite(ema_min_sep_atr) or ema_min_sep_atr < 0:
+            raise ValueError("ema_min_sep_atr must be finite and non-negative")
         self.episodes: list[tuple[np.ndarray, float | np.ndarray]] = []
         for prices, atr in episodes:
             series = np.asarray(prices, dtype=float)
@@ -643,11 +662,18 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         if not self.episodes:
             raise ValueError("at least one episode is required")
         self.engine_config = engine_config or EngineConfig()
+        self.lock_until_sl_tp = lock_until_sl_tp
+        self.ema_trend_filter = ema_trend_filter
+        self.ema_min_sep_atr = ema_min_sep_atr
+        if lock_until_sl_tp:
+            self.engine_config = replace(self.engine_config, trailing_enabled=False)
         self.reward_config = reward_config or TradingRewardConfig()
         self.warmup_ticks = int(warmup_ticks)
         self.action_space = spaces.Box(0.0, 1.0, shape=(4,), dtype=np.float32)
         self.observation_space = spaces.Box(
-            -1e4, 1e4, shape=(TRADING_OBSERVATION_SIZE,), dtype=np.float32
+            -1e4, 1e4,
+            shape=(TRADING_OBSERVATION_SIZE + int(self.engine_config.confirmed_reversal_exit),),
+            dtype=np.float32,
         )
         self._engine = TradeEngine(self.engine_config)
         self._features = TickFeatureBuilder()
@@ -685,12 +711,16 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._engine.reset()
         self._features.reset()
         self._features.update(self._prices[0])
+        self._ema_90 = self._ema_300 = float(self._prices[0])
         self._episode_trades: list[float] = []
         self._done = False
         return self._observe(), {"episode_index": self._episode_index}
 
     def _observe(self) -> np.ndarray:
-        return self._features.observation(self._atr, self._engine)
+        observation = self._features.observation(self._atr, self._engine)
+        if self.engine_config.confirmed_reversal_exit:
+            observation = np.append(observation, np.float32(self._engine.reversal_streak / 2))
+        return observation
 
     def _atr_at(self, index: int) -> float:
         if isinstance(self._episode_atr, np.ndarray):
@@ -709,7 +739,30 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._atr = self._atr_at(self._tick)
         price = float(self._prices[self._tick])
         self._features.update(price)
+        if self.ema_trend_filter:
+            prev_ema_90 = self._ema_90
+            self._ema_90 += (price - self._ema_90) * 2.0 / 91
+            self._ema_300 += (price - self._ema_300) * 2.0 / 301
         was_flat = self._engine.side == 0
+        if self.ema_trend_filter and was_flat:
+            intent = map_action(action_array)[0]
+            if (
+                (intent == LONG and not (
+                    price > self._ema_90 > self._ema_300
+                    and self._ema_90 - self._ema_300 >= self.ema_min_sep_atr * self._atr
+                    and self._ema_90 > prev_ema_90
+                ))
+                or (intent == SHORT and not (
+                    price < self._ema_90 < self._ema_300
+                    and self._ema_300 - self._ema_90 >= self.ema_min_sep_atr * self._atr
+                    and self._ema_90 < prev_ema_90
+                ))
+            ):
+                action_array = action_array.copy()
+                action_array[0] = 0.5
+        elif self.lock_until_sl_tp and not was_flat:
+            action_array = action_array.copy()
+            action_array[0] = 0.5
         events = self._engine.step(
             price,
             self._atr,
@@ -726,8 +779,12 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
             if event["type"] == "exit":
                 reward += shape_trade_reward(event, self.reward_config)
                 self._episode_trades.append(float(event["pnl_r"]))
-        if was_flat and not events:
-            reward -= self.reward_config.idle_penalty
+        if was_flat:
+            if any(event["type"] == "entry" for event in events):
+                reward -= self.reward_config.entry_cost_penalty
+            elif not events:
+                reward += self.reward_config.idle_reward
+                reward -= self.reward_config.idle_penalty
         cfg = self.reward_config
         lookback = int(cfg.dead_chase_lookback)
         if self._engine.side != 0 and not events and self._tick >= lookback:

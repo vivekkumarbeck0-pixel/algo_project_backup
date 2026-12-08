@@ -29,7 +29,10 @@ from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from ppo_futures_sheet import FuturesTickRecorder
+from ppo_futures_sheet import (
+    FuturesTickRecorder,
+    SAMPLE_SECONDS as FUTURES_SAMPLE_SECONDS,
+)
 
 from crude_tick_policy import (
     FLAT,
@@ -43,6 +46,11 @@ from crude_tick_policy import (
 IST = ZoneInfo("Asia/Kolkata")
 LOG_DIR = Path(__file__).resolve().parent / "ppo_shadow_logs"
 logger = logging.getLogger("crude_ppo_paper")
+MODEL_PATH_ENV = "PPO_MODEL_PATH"
+POLICY_SAMPLE_SECONDS = FUTURES_SAMPLE_SECONDS
+EMA_FAST_PERIOD = 90
+EMA_SLOW_PERIOD = 300
+EMA_MIN_SEP_ATR = 0.0
 
 
 POINT_VALUE_INR = 100.0  # Rs 50 friction == 0.5 crude points
@@ -273,9 +281,12 @@ class PaperRunner:
         fixed_atr: float | None = None,
         tick_recorder: FuturesTickRecorder | None = None,
         option_quote_source: Any | None = None,
+        sampling_seconds: float = POLICY_SAMPLE_SECONDS,
     ):
         if fixed_atr is None and atr_source is None:
             raise ValueError("provide a BarAtr source or a fixed ATR")
+        if not np.isfinite(sampling_seconds) or sampling_seconds < 0:
+            raise ValueError("sampling_seconds must be finite and non-negative")
         self.policy, self.writer = policy, writer
         self.limits = limits or RunnerLimits()
         self.engine = TradeEngine(engine_config)
@@ -283,6 +294,7 @@ class PaperRunner:
         self.atr_source, self.fixed_atr = atr_source, fixed_atr
         self.tick_recorder = tick_recorder
         self.option_quote_source = option_quote_source
+        self.sampling_seconds = sampling_seconds
         self._recording_failed = False
         self._day: str | None = None
         self._day_trades = 0
@@ -294,6 +306,10 @@ class PaperRunner:
         self._option_entry_price: float | None = None
         self._last_option_price: float | None = None
         self._last_option_quote_monotonic: float | None = None
+        self._last_policy_sample_at: datetime | None = None
+        self._ema_90: float | None = None
+        self._ema_300: float | None = None
+        self._previous_ema_90: float | None = None
 
     def _market_open(self, ts: datetime) -> bool:
         if ts.weekday() >= 5:
@@ -356,6 +372,9 @@ class PaperRunner:
             self._day, self._day_trades, self._day_r = day, 0, 0.0
             self._day_net_pnl_inr = 0.0
             self.features.reset()
+            self._last_policy_sample_at = None
+            self._ema_90 = self._ema_300 = None
+            self._previous_ema_90 = None
         if not self._market_open(ts):
             return []
         self._last_price = price
@@ -373,7 +392,14 @@ class PaperRunner:
                 if self._recording_failed:
                     logger.info("PPO futures tick recording recovered")
                 self._recording_failed = False
-        self.features.update(price)
+        is_policy_sample = (
+            self._last_policy_sample_at is None
+            or (ts - self._last_policy_sample_at).total_seconds() >= self.sampling_seconds
+        )
+        if is_policy_sample:
+            self._last_policy_sample_at = ts
+            self.features.update(price)
+            self._update_ema_trend(price)
         if atr is None or atr <= 0:
             return []
 
@@ -391,8 +417,22 @@ class PaperRunner:
             self._release_option_contract(events)
             return events
 
+        if not is_policy_sample:
+            return []
         observation = self.features.observation(atr, self.engine)
+        if self.engine.config.confirmed_reversal_exit:
+            observation = np.append(
+                observation, np.float32(self.engine.reversal_streak / 2)
+            )
         action = np.clip(np.asarray(self.policy(observation), dtype=np.float32).reshape(-1), 0.0, 1.0)
+        intent = map_action(action)[0]
+        if (
+            self.engine.side == FLAT
+            and intent != FLAT
+            and not self._ema_trend_allows_entry(intent, price, atr)
+        ):
+            action = action.copy()
+            action[0] = 0.5
         halt_reasons = []
         if self._day_trades >= self.limits.max_trades_per_day:
             halt_reasons.append("max_trades_per_day")
@@ -465,6 +505,30 @@ class PaperRunner:
         self._emit(ts, events)
         self._release_option_contract(events)
         return events
+
+    def _update_ema_trend(self, price: float) -> None:
+        if self._ema_90 is None or self._ema_300 is None:
+            self._ema_90 = self._ema_300 = price
+            self._previous_ema_90 = price
+        else:
+            self._previous_ema_90 = self._ema_90
+            self._ema_90 += (price - self._ema_90) * 2.0 / (EMA_FAST_PERIOD + 1)
+            self._ema_300 += (price - self._ema_300) * 2.0 / (EMA_SLOW_PERIOD + 1)
+
+    def _ema_trend_allows_entry(self, intent: int, price: float, atr: float) -> bool:
+        if self._ema_90 is None or self._ema_300 is None or self._previous_ema_90 is None:
+            return False
+        if intent > 0:
+            return (
+                price > self._ema_90 > self._ema_300
+                and self._ema_90 - self._ema_300 >= EMA_MIN_SEP_ATR * atr
+                and self._ema_90 > self._previous_ema_90
+            )
+        return (
+            price < self._ema_90 < self._ema_300
+            and self._ema_300 - self._ema_90 >= EMA_MIN_SEP_ATR * atr
+            and self._ema_90 < self._previous_ema_90
+        )
 
     def _fresh_option_price(self) -> float | None:
         if self.option_quote_source is None or self._option_contract is None:
@@ -605,6 +669,13 @@ class PaperRunner:
         return events
 
 
+def default_model_path() -> Path:
+    configured_path = os.getenv(MODEL_PATH_ENV, "").strip()
+    if configured_path:
+        return Path(configured_path).expanduser()
+    return Path(__file__).resolve().parent / "models" / "futures_ema_dec7_seed42.zip"
+
+
 def load_policy(model_path: Path) -> Callable[[np.ndarray], np.ndarray]:
     if not model_path.exists():
         raise FileNotFoundError(
@@ -619,12 +690,24 @@ def load_policy(model_path: Path) -> Callable[[np.ndarray], np.ndarray]:
 
         model = PPO.load(str(model_path))
     shape = tuple(model.observation_space.shape)
-    if shape != (OBSERVATION_SIZE,):
+    supported_shapes = {(OBSERVATION_SIZE,), (OBSERVATION_SIZE + 1,)}
+    if shape not in supported_shapes:
         raise SystemExit(
             f"Model expects observations of shape {shape} but the trading policy produces "
-            f"({OBSERVATION_SIZE},). Retrain with train_crude_trading_ppo.py."
+            f"({OBSERVATION_SIZE},) or ({OBSERVATION_SIZE + 1},)."
         )
-    return lambda obs: model.predict(obs, deterministic=True)[0]
+
+    def predict(observation: np.ndarray) -> np.ndarray:
+        model_observation = np.asarray(observation, dtype=np.float32).reshape(-1)
+        if shape == (OBSERVATION_SIZE,) and model_observation.size == OBSERVATION_SIZE + 1:
+            model_observation = model_observation[:OBSERVATION_SIZE]
+        if model_observation.shape != shape:
+            raise ValueError(
+                f"Policy observation has shape {model_observation.shape}; model expects {shape}."
+            )
+        return model.predict(model_observation, deterministic=True)[0]
+
+    return predict
 
 
 def csv_ticks(path: Path) -> Iterator[tuple[datetime, float]]:
@@ -897,7 +980,7 @@ def run_live_forever(
     stop_event: threading.Event | None = None,
 ) -> None:
     """Live PPO paper loop for a background thread: never raises, restarts on failure."""
-    model_path = model_path or Path(__file__).resolve().parent / "models" / "crude_trading_ppo_best.zip"
+    model_path = model_path or default_model_path()
     stop_event = stop_event or threading.Event()
     sink = PpoSheetSink()
     while not stop_event.is_set():
@@ -909,7 +992,10 @@ def run_live_forever(
             runner = PaperRunner(
                 load_policy(model_path),
                 ShadowLogWriter(LOG_DIR, sheet_sink=sink),
-                engine_config=EngineConfig(0.0, 0.0, trailing_enabled=False),
+                engine_config=EngineConfig(
+                    0.0, 0.0, trailing_enabled=False, confirmed_reversal_exit=True
+                ),
+                sampling_seconds=POLICY_SAMPLE_SECONDS,
                 atr_source=atr,
                 option_quote_source=make_live_option_quote_source(),
                 tick_recorder=(
@@ -943,7 +1029,7 @@ def run_live_forever(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", type=Path, default=Path(__file__).resolve().parent / "models" / "crude_trading_ppo_best.zip")
+    parser.add_argument("--model", type=Path, default=default_model_path())
     parser.add_argument("--source", choices=("csv", "angel"), required=True)
     parser.add_argument("--ticks", type=Path, help="CSV with timestamp,price (csv source)")
     parser.add_argument("--token", help="MCX instrument token (angel source)")
@@ -985,8 +1071,12 @@ def run_once(args, model_path: Path) -> None:
         load_policy(model_path),
         ShadowLogWriter(args.log_dir, sheet_sink=sink, local_logging=args.local_logs),
         engine_config=EngineConfig(
-            args.slippage_points, args.cost_points, trailing_enabled=False
+            args.slippage_points,
+            args.cost_points,
+            trailing_enabled=False,
+            confirmed_reversal_exit=True,
         ),
+        sampling_seconds=POLICY_SAMPLE_SECONDS,
         atr_source=None if args.atr else BarAtr(args.atr_bar_seconds),
         fixed_atr=args.atr,
         option_quote_source=(

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from crude_tick_env import CrudeTradingEnv
+from crude_tick_env import CrudeTradingEnv, TradingRewardConfig
 from crude_tick_policy import EngineConfig, SIDE_NAMES, map_action
 from ppo_futures_sheet import HEADERS, WORKSHEET_TITLE
 
@@ -127,6 +127,8 @@ def split_days(episodes: list[tuple[str, np.ndarray, np.ndarray]], holdout_fract
 
 def evaluate(model: Any, env: CrudeTradingEnv) -> dict[str, Any]:
     intents: Counter[str] = Counter()
+    exit_reasons: Counter[str] = Counter()
+    entry_count = 0
     side_metrics = {
         side: {"trades": 0, "wins": 0, "net_r": 0.0, "net_points": 0.0}
         for side in ("LONG", "SHORT")
@@ -140,7 +142,11 @@ def evaluate(model: Any, env: CrudeTradingEnv) -> dict[str, Any]:
             intents[SIDE_NAMES[map_action(action)[0]]] += 1
             obs, _, done, _, info = env.step(action)
             for event in info["events"]:
+                if event["type"] == "entry":
+                    entry_count += 1
+                    continue
                 if event["type"] == "exit":
+                    exit_reasons[event["reason"]] += 1
                     side = side_metrics[event["side"]]
                     side["trades"] += 1
                     side["wins"] += int(event["pnl_points"] > 0)
@@ -149,10 +155,27 @@ def evaluate(model: Any, env: CrudeTradingEnv) -> dict[str, Any]:
                     equity += float(event["pnl_points"])
                     peak = max(peak, equity)
                     max_drawdown = max(max_drawdown, peak - equity)
-    return {"intents": dict(intents), "sides": side_metrics, "max_drawdown_points": max_drawdown}
+    total_ticks = sum(intents.values())
+    return {
+        "intents": dict(intents),
+        "total_ticks": total_ticks,
+        "flat_intent_rate": intents["FLAT"] / total_ticks,
+        "entry_count": entry_count,
+        "sides": side_metrics,
+        "exit_reasons": dict(exit_reasons),
+        "max_drawdown_points": max_drawdown,
+    }
 
 
-def run(rows: list[dict[str, str]], model_path: Path, timesteps: int, seed: int, holdout_fraction: float) -> dict[str, Any]:
+def run(
+    rows: list[dict[str, str]], model_path: Path, timesteps: int, seed: int,
+    holdout_fraction: float, *, lock_until_sl_tp: bool = False,
+    loss_multiplier: float = 1.0, premature_exit_penalty: float = 0.0,
+    take_profit_bonus: float = 0.0, idle_reward: float = 0.01,
+    baseline_model_path: Path | None = None,
+    ema_trend_filter: bool = False,
+    ema_min_sep_atr: float = 0.5,
+) -> dict[str, Any]:
     if timesteps <= 0:
         raise ValueError("total timesteps must be positive")
     if model_path.suffix:
@@ -165,12 +188,37 @@ def run(rows: list[dict[str, str]], model_path: Path, timesteps: int, seed: int,
     train, holdout, train_days, holdout_days = split_days(episodes, holdout_fraction)
     from stable_baselines3 import PPO
 
-    config = EngineConfig(cost_points=0.5, trailing_enabled=False)
-    train_env = CrudeTradingEnv(train, engine_config=config, warmup_ticks=100)
-    holdout_env = CrudeTradingEnv(holdout, engine_config=config, warmup_ticks=100)
+    config = EngineConfig(
+        cost_points=0.5, trailing_enabled=False, confirmed_reversal_exit=True
+    )
+    reward_config = TradingRewardConfig(
+        idle_reward=idle_reward,
+        loss_multiplier=loss_multiplier,
+        premature_exit_penalty=premature_exit_penalty,
+        take_profit_bonus=take_profit_bonus,
+    )
+    train_env = CrudeTradingEnv(
+        train, engine_config=config, reward_config=reward_config,
+        warmup_ticks=100, lock_until_sl_tp=lock_until_sl_tp,
+        ema_trend_filter=ema_trend_filter,
+        ema_min_sep_atr=ema_min_sep_atr,
+    )
+    holdout_env = CrudeTradingEnv(
+        holdout, engine_config=config, reward_config=reward_config,
+        warmup_ticks=100, lock_until_sl_tp=lock_until_sl_tp,
+        ema_trend_filter=ema_trend_filter,
+        ema_min_sep_atr=ema_min_sep_atr,
+    )
     model = PPO("MlpPolicy", train_env, verbose=1, seed=seed, n_steps=256, batch_size=64)
     model.learn(total_timesteps=timesteps)
     metrics = evaluate(model, holdout_env)
+    baseline_comparison = None
+    if baseline_model_path is not None:
+        baseline_model = PPO.load(str(baseline_model_path))
+        baseline_comparison = {
+            "model": str(baseline_model_path),
+            "metrics": evaluate(baseline_model, holdout_env),
+        }
     report = {
         "input": counts,
         "train_days": train_days,
@@ -181,6 +229,24 @@ def run(rows: list[dict[str, str]], model_path: Path, timesteps: int, seed: int,
         "actual_timesteps": int(model.num_timesteps),
         "seed": seed,
         "cost_points": config.cost_points,
+        "action_ranges": {
+            "sl_atr": list(config.sl_atr_bounds),
+            "target_rr": list(config.tp_rr_bounds),
+        },
+        "policy_exit": "disabled" if lock_until_sl_tp else "two_consecutive_opposite_signals_with_opposite_momentum",
+        "lock_until_sl_tp": lock_until_sl_tp,
+        "ema_trend_filter": ema_trend_filter,
+        "ema_min_sep_atr": ema_min_sep_atr,
+        "flat_and_entry_rewards": {
+            "idle_reward": reward_config.idle_reward,
+            "idle_penalty": reward_config.idle_penalty,
+            "entry_cost_penalty": reward_config.entry_cost_penalty,
+        },
+        "reward_shaping": {
+            "loss_multiplier": loss_multiplier,
+            "premature_exit_penalty": premature_exit_penalty,
+            "take_profit_bonus": take_profit_bonus,
+        },
         "sampling_seconds": 10,
         "metrics": metrics,
         "limitations": [
@@ -189,6 +255,8 @@ def run(rows: list[dict[str, str]], model_path: Path, timesteps: int, seed: int,
             "Not validated for live or paper deployment.",
         ],
     }
+    if baseline_comparison is not None:
+        report["baseline_comparison"] = baseline_comparison
     model_path.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(model_path))
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -204,9 +272,24 @@ def main() -> None:
     parser.add_argument("--total-timesteps", type=int, default=100_000)
     parser.add_argument("--holdout-fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lock-until-sl-tp", action="store_true", help="ignore opposite signals while in a position")
+    parser.add_argument("--ema-trend-filter", action="store_true", help="gate new entries by 90- and 300-tick EMA alignment")
+    parser.add_argument("--ema-min-sep-atr", type=float, default=0.5, help="minimum EMA separation in ATR units when the filter is enabled")
+    parser.add_argument("--loss-multiplier", type=float, default=1.0)
+    parser.add_argument("--premature-exit-penalty", type=float, default=0.0, help="penalty for policy exits in R")
+    parser.add_argument("--take-profit-bonus", type=float, default=0.0, help="bonus for take-profit exits in R")
+    parser.add_argument("--idle-reward", type=float, default=0.01, help="per-tick reward for staying flat")
+    parser.add_argument("--baseline-model-path", type=Path, help="optional existing model to evaluate on the same holdout split")
     args = parser.parse_args()
     rows = load_sheet_rows() if args.sheet else load_csv_rows(args.csv)
-    report = run(rows, args.model_path, args.total_timesteps, args.seed, args.holdout_fraction)
+    report = run(
+        rows, args.model_path, args.total_timesteps, args.seed, args.holdout_fraction,
+        lock_until_sl_tp=args.lock_until_sl_tp, loss_multiplier=args.loss_multiplier,
+        premature_exit_penalty=args.premature_exit_penalty, take_profit_bonus=args.take_profit_bonus,
+        idle_reward=args.idle_reward, baseline_model_path=args.baseline_model_path,
+        ema_trend_filter=args.ema_trend_filter,
+        ema_min_sep_atr=args.ema_min_sep_atr,
+    )
     print(json.dumps(report, indent=2))
 
 

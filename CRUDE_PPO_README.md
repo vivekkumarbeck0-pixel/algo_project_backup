@@ -40,9 +40,12 @@ and tick trading environment. This relaxation changes entry behavior, not the
 saved model's action probabilities; retrain and evaluate separately before
 replacing a model, and compare trade counts and net results by direction.
 
-The paper runner loads `crude_trading_ppo_best.zip`, a continuous-action tick
-policy. In the live paper runner, PPO still observes crude futures ticks and a
-futures bar ATR. A LONG signal selects a buy-only ATM CE and a SHORT signal
+The paper runner loads `models/futures_ema_dec7_seed42.zip` by default;
+`PPO_MODEL_PATH` can select another model. The live runner samples inference
+every 10 seconds, enables the EMA trend filter with a zero-ATR minimum EMA
+separation, and exits a position only after two consecutive opposite policy
+signals whose momentum supports the opposite direction. A LONG signal selects
+a buy-only ATM CE and a SHORT signal
 selects a buy-only ATM PE, using the nearest available expiry. Entries require
 a fresh option quote; paper entry and exit prices and PnL are taken from the
 option premium, with one configured lot and the fixed Rs 50 charge. PPO stop,
@@ -97,19 +100,58 @@ day boundaries. It skips samples without a usable ATR and short segments.
 It saves a candidate ZIP and a holdout JSON report with action counts, trade
 count, wins, net points/R by direction, and max drawdown in points. The
 simulation uses each sample's ATR, a 0.5-point round-trip cost, and no
-trailing stop. At least 10 days is only an operational minimum, not proof
+trailing stop. For a policy exit, two consecutive opposite signals must each
+also pass the existing momentum thresholds in the opposite direction. A
+non-confirming sample resets the count; stop-loss, take-profit and episode-end
+exits remain active. The optional `--ema-trend-filter` additionally requires
+price and 90/300-tick EMAs to align with a new entry, the 90-tick EMA to move
+in the entry direction, and EMA separation to be at least `--ema-min-sep-atr`
+times the current ATR (default 0.5; non-negative). EMAs start at the first
+price and update causally within each episode (including the 360-sample
+boundary); existing positions and reversal signals are unaffected. The flag is
+off by default; both settings are recorded in the holdout report. The futures-only
+observation includes the pending reversal count, so older futures models
+must be retrained for this environment; this does not change the option paper
+runner or its policy. At least 10 days is only an operational minimum, not proof
 that a model is reliable. The default 80/20 split means 10 days yields only 8
 training days and 2 holdout days. Treat the candidate as experimental and test
 it on a separate, later 20-day period before considering live use; 30-45
 training days provide more varied regimes.
 
+The experimental futures policy maps stop-loss distance to 0.8-1.8 ATR and
+target distance to 1.0-2.0 R. Its reward gives 0.01 R per flat tick, charges
+0.05 R once when opening a position, and no longer penalizes idling by default.
+The holdout report records these ranges and reward settings.
+
+To compare this setup against the most recent candidate, keep the same seed,
+timesteps, and chronological holdout split while using a fresh model path:
+
+```powershell
+python train_futures_ppo.py --sheet --model-path .\models\futures_candidate_rr2_01 --total-timesteps 300000 --seed 42 --idle-reward 0.01 --loss-multiplier 1.5 --premature-exit-penalty 0.2 --take-profit-bonus 0.5 --baseline-model-path .\models\futures_candidate_20261127.zip
+```
+
+An opt-in locked and asymmetrically shaped experiment can be run with:
+
+```powershell
+python train_futures_ppo.py --sheet --model-path .\models\futures_locked_experiment --lock-until-sl-tp --loss-multiplier 1.5 --premature-exit-penalty 0.25 --take-profit-bonus 0.5
+```
+
+The lock ignores direction signals while a position is open and disables
+trailing stops; only stop-loss, take-profit or the episode boundary closes the
+position. The policy can still extend its target. The multiplier applies to
+negative net R, the fixed premature penalty applies to policy exits (therefore
+not to locked trades), and the fixed bonus applies only to take-profit exits.
+These settings are added to the flat/entry incentives above and apply only
+during training; neutral defaults for these three flags preserve their prior
+reward shaping. The report records the settings and exit reasons. Net
+points/R and drawdown remain unshaped execution metrics.
+
 This is an experimental replay, not an automatic model replacement. Episodes
 reset after up to 360 samples, do not apply the runner's daily trade/loss
-limits, and cannot see stops crossed between 10-second samples. The runner
-currently processes every received tick rather than every 10 seconds. Align
-the paper runner and training cadence and validate realistic execution,
-costs, daily limits and an untouched later period before considering use.
-Do not use the report as a profitability or live-trading guarantee.
+limits, and cannot see stops crossed between 10-second samples. Validate
+realistic execution, costs, daily limits and an untouched later period before
+considering use. Do not use the report as a profitability or live-trading
+guarantee.
 
 ## Data contract and limits
 

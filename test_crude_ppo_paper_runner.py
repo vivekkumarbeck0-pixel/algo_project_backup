@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -11,6 +12,8 @@ from crude_ppo_paper_runner import (
     PaperRunner,
     RunnerLimits,
     ShadowLogWriter,
+    default_model_path,
+    load_policy,
 )
 from crude_tick_env import CrudeTradingEnv, TradingRewardConfig, shape_trade_reward
 from crude_tick_policy import EngineConfig, OBSERVATION_SIZE, TickFeatureBuilder, TradeEngine, map_action
@@ -18,6 +21,82 @@ from crude_tick_policy import EngineConfig, OBSERVATION_SIZE, TickFeatureBuilder
 LONG_ACT = [1.0, 0.0, 1.0, 1.0]  # long, 1.0 ATR (minimum) stop, 4R target
 SHORT_ACT = [0.0, 0.0, 1.0, 1.0]
 HOLD_ACT = [0.5, 0.0, 1.0, 1.0]
+
+
+def make_per_tick_runner(*args, **kwargs):
+    kwargs.setdefault("sampling_seconds", 0)
+    return PaperRunner(*args, **kwargs)
+
+
+def test_default_model_path_and_environment_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("PPO_MODEL_PATH", raising=False)
+    assert default_model_path() == (
+        Path(__file__).resolve().parent / "models" / "futures_ema_dec7_seed42.zip"
+    )
+
+    override = tmp_path / "custom-model.zip"
+    monkeypatch.setenv("PPO_MODEL_PATH", str(override))
+    assert default_model_path() == override
+
+
+def test_default_model_accepts_its_twenty_feature_observation():
+    policy = load_policy(default_model_path())
+    action = policy(np.zeros(OBSERVATION_SIZE + 1, dtype=np.float32))
+    assert action.shape == (4,)
+
+
+def test_runner_samples_every_ten_seconds_and_uses_ema_entry_filter(tmp_path):
+    observations = []
+
+    def policy(observation):
+        observations.append(observation.copy())
+        return np.asarray(LONG_ACT)
+
+    runner = PaperRunner(
+        policy,
+        ShadowLogWriter(tmp_path),
+        fixed_atr=2.0,
+        engine_config=EngineConfig(confirmed_reversal_exit=True, trailing_enabled=False),
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+
+    assert runner.on_tick(start, 100.0) == []
+    assert runner.on_tick(start + timedelta(seconds=9), 120.0) == []
+    events = runner.on_tick(start + timedelta(seconds=10), 101.0)
+
+    assert len(observations) == 2
+    assert observations[0].shape == (OBSERVATION_SIZE + 1,)
+    assert events[0]["type"] == "entry" and events[0]["side"] == "LONG"
+
+
+def test_runner_exits_after_two_opposite_signals_with_opposite_momentum(tmp_path):
+    policy_calls = 0
+
+    def policy(_observation):
+        nonlocal policy_calls
+        policy_calls += 1
+        return np.asarray(LONG_ACT if policy_calls <= 2 else SHORT_ACT)
+
+    runner = PaperRunner(
+        policy,
+        ShadowLogWriter(tmp_path),
+        fixed_atr=50.0,
+        engine_config=EngineConfig(confirmed_reversal_exit=True, trailing_enabled=False),
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+    assert runner.on_tick(start, 100.0) == []
+    entry = runner.on_tick(start + timedelta(seconds=10), 105.0)
+    assert entry[0]["type"] == "entry"
+
+    for sample in range(1, 11):
+        assert runner.on_tick(
+            start + timedelta(seconds=10 * (sample + 1)), 105.0 - sample
+        ) == []
+
+    exit_events = runner.on_tick(start + timedelta(seconds=120), 94.0)
+    assert len(exit_events) == 1
+    assert exit_events[0]["type"] == "exit"
+    assert exit_events[0]["reason"] == "policy_exit"
 
 
 def test_long_take_profit_with_slippage():
@@ -135,7 +214,7 @@ def test_env_trades_and_closes_at_episode_end():
 def test_runner_disables_local_logs_by_default_and_respects_daily_limit(tmp_path):
     log_dir = tmp_path / "ppo_shadow_logs"
     writer = ShadowLogWriter(log_dir)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(LONG_ACT),
         writer,
         limits=RunnerLimits(max_trades_per_day=1),
@@ -153,7 +232,7 @@ def test_runner_disables_local_logs_by_default_and_respects_daily_limit(tmp_path
 def test_runner_can_opt_in_to_local_logs(tmp_path):
     log_dir = tmp_path / "ppo_shadow_logs"
     writer = ShadowLogWriter(log_dir, local_logging=True)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(LONG_ACT),
         writer,
         fixed_atr=2.0,
@@ -176,7 +255,7 @@ def test_runner_records_ticks_before_atr_warmup_and_after(tmp_path):
     store = Store()
     atr = BarAtr(period=2)
     recorder = FuturesTickRecorder("123", store)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(HOLD_ACT),
         ShadowLogWriter(tmp_path),
         atr_source=atr,
@@ -204,7 +283,7 @@ def test_recording_failure_does_not_block_paper_trading(tmp_path, caplog):
                 raise OSError("disk unavailable")
 
     recorder = Recorder()
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path),
         fixed_atr=2.0, tick_recorder=recorder,
     )
@@ -225,7 +304,8 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
     stop = threading.Event()
     recorders = []
     rows = []
-
+    policy_paths = []
+    runner_configs = []
     def recorder_factory(token):
         class Store:
             def append(self, batch):
@@ -238,19 +318,34 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
         yield datetime(2026, 10, 26, 10, 0), 8050.0
         stop.set()
 
+    real_runner = module.PaperRunner
+
+    def runner_factory(*args, **kwargs):
+        runner_configs.append(kwargs)
+        return real_runner(*args, **kwargs)
+
+    def policy_loader(path):
+        policy_paths.append(path)
+        return lambda obs: np.asarray(HOLD_ACT)
+
     monkeypatch.setenv("ENABLE_PPO_FUTURES_RECORDING", "1" if enabled else "0")
+    monkeypatch.delenv("PPO_MODEL_PATH", raising=False)
     monkeypatch.setattr(module, "FuturesTickRecorder", recorder_factory)
+    monkeypatch.setattr(module, "PaperRunner", runner_factory)
     monkeypatch.setattr(module, "PpoSheetSink", lambda: None)
     monkeypatch.setattr(module, "resolve_front_month_token", lambda: "123")
     monkeypatch.setattr(module, "seed_atr_from_history", lambda *args: False)
     monkeypatch.setattr(module, "make_live_option_quote_source", lambda: object())
-    monkeypatch.setattr(module, "load_policy", lambda path: lambda obs: np.asarray(HOLD_ACT))
+    monkeypatch.setattr(module, "load_policy", policy_loader)
     monkeypatch.setattr(module, "angel_ticks", ticks)
 
     module.run_live_forever(stop_event=stop, retry_seconds=0)
 
     assert bool(recorders) is enabled
     assert bool(rows) is enabled
+    assert policy_paths == [default_model_path()]
+    assert runner_configs[0]["sampling_seconds"] == 10
+    assert runner_configs[0]["engine_config"].confirmed_reversal_exit
 
 
 def test_option_quote_source_resolves_atm_leg_and_requires_fresh_quote():
@@ -357,7 +452,7 @@ def test_paper_runner_records_actual_option_premium_pnl(tmp_path):
     source = OptionQuoteSource()
     writer = ShadowLogWriter(tmp_path)
     actions = iter([HOLD_ACT] * 20 + [[1.0, 0.0, 0.0, 1.0]] * 3)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(next(actions)),
         writer,
         fixed_atr=2.0,
@@ -421,7 +516,7 @@ def test_stale_option_quote_at_session_end_is_not_counted_as_pnl(tmp_path):
     source = OptionQuoteSource()
     actions = iter([HOLD_ACT] * 20 + [[1.0, 0.0, 0.0, 1.0]])
     writer = ShadowLogWriter(tmp_path, local_logging=True)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(next(actions)),
         writer,
         fixed_atr=2.0,
@@ -448,7 +543,7 @@ def test_stale_option_quote_at_session_end_is_not_counted_as_pnl(tmp_path):
 
 
 def test_runner_processes_ticks_without_per_tick_output(tmp_path, capsys):
-    runner = PaperRunner(lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path), fixed_atr=2.0)
+    runner = make_per_tick_runner(lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path), fixed_atr=2.0)
     start = datetime(2026, 10, 26, 10, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
     assert runner.on_tick(start, 100.0) == []
     events = runner.on_tick(start + timedelta(seconds=1), 101.0)
@@ -458,7 +553,7 @@ def test_runner_processes_ticks_without_per_tick_output(tmp_path, capsys):
 
 def test_runner_processes_short_and_flat_intents_without_output(tmp_path, capsys):
     actions = iter([SHORT_ACT, SHORT_ACT, HOLD_ACT])
-    runner = PaperRunner(lambda obs: np.asarray(next(actions)), ShadowLogWriter(tmp_path), fixed_atr=2.0)
+    runner = make_per_tick_runner(lambda obs: np.asarray(next(actions)), ShadowLogWriter(tmp_path), fixed_atr=2.0)
     start = datetime(2026, 10, 26, 10, 0)
     assert runner.on_tick(start, 100.0) == []
     events = runner.on_tick(start + timedelta(seconds=1), 99.0)
@@ -475,7 +570,7 @@ def test_runner_enters_both_sides_at_relaxed_momentum_thresholds(
     tmp_path, capsys, side, action, direction
 ):
     actions = iter([HOLD_ACT] * 20 + [action])
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(next(actions)), ShadowLogWriter(tmp_path), fixed_atr=20.0
     )
     start = datetime(2026, 10, 26, 10, 0)
@@ -491,7 +586,7 @@ def test_runner_enters_both_sides_at_relaxed_momentum_thresholds(
 
 
 def test_runner_silently_respects_daily_trade_limit(tmp_path, capsys):
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.asarray(LONG_ACT),
         ShadowLogWriter(tmp_path),
         limits=RunnerLimits(max_trades_per_day=0),
@@ -517,13 +612,13 @@ def test_runner_silently_skips_policy_when_not_evaluated(
     def policy(obs):
         pytest.fail("policy must not run")
 
-    runner = PaperRunner(policy, ShadowLogWriter(tmp_path), fixed_atr=fixed_atr, atr_source=BarAtr())
+    runner = make_per_tick_runner(policy, ShadowLogWriter(tmp_path), fixed_atr=fixed_atr, atr_source=BarAtr())
     assert runner.on_tick(timestamp, price) == []
     assert capsys.readouterr().out == ""
 
 
 def test_runner_flattens_before_close_and_ignores_closed_market(tmp_path):
-    runner = PaperRunner(lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path), fixed_atr=2.0)
+    runner = make_per_tick_runner(lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path), fixed_atr=2.0)
     ist = timezone(timedelta(hours=5, minutes=30))
     runner.on_tick(datetime(2026, 10, 26, 22, 59, tzinfo=ist), 100.0)
     runner.on_tick(datetime(2026, 10, 26, 23, 0, tzinfo=ist), 101.0)
@@ -726,7 +821,7 @@ def test_exit_rows_go_to_ppo_sheet_with_fixed_charges(tmp_path):
 
     rows = []
     sink = PpoSheetSink(rows.append)
-    runner = PaperRunner(
+    runner = make_per_tick_runner(
         lambda obs: np.array(LONG_ACT), ShadowLogWriter(tmp_path, sheet_sink=sink), fixed_atr=1.0
     )
     start = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)

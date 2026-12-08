@@ -19,9 +19,9 @@ TRAILING_GAP_R_BOUNDS = (0.5, 1.0)
 
 FLAT, LONG, SHORT = 0, 1, -1
 SIDE_NAMES = {FLAT: "FLAT", LONG: "LONG", SHORT: "SHORT"}
-SL_ATR_BOUNDS = (1.0, 3.0)  # >= 1 ATR so slippage/noise cannot instantly stop a trade out
-MIN_ENTRY_TARGET_RR = 1.5  # every new trade must aim for at least this RR
-TP_RR_BOUNDS = (MIN_ENTRY_TARGET_RR, 4.0)
+SL_ATR_BOUNDS = (0.8, 1.8)
+MIN_ENTRY_TARGET_RR = 1.0  # every new trade must aim for at least this RR
+TP_RR_BOUNDS = (MIN_ENTRY_TARGET_RR, 2.0)
 # Minimum signed momentum (ATR units) for 5- and 20-tick entry confirmation.
 MIN_ENTRY_MOMENTUM_ATR = (0.05, 0.1)
 # Mirrors trading_crude.py: the trail arms after a fixed premium gain and the
@@ -93,6 +93,7 @@ class EngineConfig:
     trail_activation_points: float = TRAIL_ACTIVATION_POINTS
     trail_breakeven_buffer_points: float = TRAIL_BREAKEVEN_BUFFER_POINTS
     trailing_enabled: bool = True
+    confirmed_reversal_exit: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -194,6 +195,7 @@ class TradeEngine:
         self.tp_rr = self.trail_gap_r = 0.0
         self.hold_ticks = 0
         self.trail_active = False
+        self.reversal_streak = 0
 
     def state_features(self, price: float, atr: float) -> list[float]:
         if self.side == FLAT:
@@ -228,6 +230,8 @@ class TradeEngine:
         """
         price = float(price)
         cfg = self.config
+        if cfg.confirmed_reversal_exit and momentum is None:
+            raise ValueError("confirmed reversal exit requires momentum")
         intent, sl_mult, tp_rr, trail_gap = map_action(
             action,
             sl_atr_bounds=cfg.sl_atr_bounds,
@@ -242,7 +246,14 @@ class TradeEngine:
                 return [self._close(price, "trailing_stop" if self.trail_active else "stop_loss")]
             if self.side * (price - self.tp) >= 0:
                 return [self._close(price, "take_profit")]
-            if intent == -self.side:
+            if cfg.confirmed_reversal_exit:
+                if intent == -self.side and self._momentum_supports(intent, momentum):
+                    self.reversal_streak += 1
+                else:
+                    self.reversal_streak = 0
+                if self.reversal_streak >= 2:
+                    return [self._close(price, "policy_exit")]
+            elif intent == -self.side:
                 return [self._close(price, "policy_exit")]
             if cfg.trailing_enabled:
                 candidate_sl = self.entry - self.side * sl_mult * atr
