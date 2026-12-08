@@ -1,8 +1,9 @@
-# Isolated crude-options PPO experiment
+# Isolated crude-futures PPO paper trader
 
 The PPO strategy keeps independent policy and position state and never places
-broker orders. When `trading_crude.py` runs, it starts this paper runner in a
-background thread by default; both use the shared Angel One market-data feed.
+broker orders. When `trading_crude.py` runs, it starts this futures-only paper
+runner in a background thread by default; both use the shared Angel One
+market-data feed.
 Set `ENABLE_PPO_PAPER=0` to disable the PPO thread. Model files and reports are
 written under `models/` by default.
 
@@ -41,30 +42,21 @@ saved model's action probabilities; retrain and evaluate separately before
 replacing a model, and compare trade counts and net results by direction.
 
 The paper runner loads `models/futures_ema_dec7_seed42.zip` by default;
-`PPO_MODEL_PATH` can select another model. The live runner samples inference
-every 10 seconds, enables the EMA trend filter with a zero-ATR minimum EMA
-separation, and exits a position only after two consecutive opposite policy
-signals whose momentum supports the opposite direction. A LONG signal selects
-a buy-only ATM CE and a SHORT signal
-selects a buy-only ATM PE, using the nearest available expiry. Entries require
-a fresh option quote; paper entry and exit prices and PnL are taken from the
-option premium, with one configured lot and the fixed Rs 50 charge. PPO stop,
-target, trailing, and opposite-signal exits are still triggered by the
-underlying futures price and ATR; the sheet records those underlying levels
-separately from the option premium fills. The option paper runner also halts
-new entries at a Rs 5,000 net daily loss. If a fresh option quote is unavailable
-at session flatten, the position is marked unpriced and excluded from PnL
-statistics rather than inventing an exit fill. No broker order is placed.
+`PPO_MODEL_PATH` can select another model. It samples inference every 10
+seconds, enables the EMA trend filter with zero minimum EMA separation in ATR
+units, and exits after two consecutive opposite policy signals with momentum
+supporting the opposite direction. LONG and SHORT positions are simulated
+directly in the crude futures contract: entry, exit, stop, target, and PnL all
+use futures prices. The paper calculation uses Rs 100 per futures point and a
+fixed Rs 50 charge per completed trade. It does not resolve option contracts,
+read option quotes, or place broker orders. Daily trade and loss limits remain
+active.
 
-The trainer (`train_crude_trading_ppo.py` or `tune_timesteps.py`) builds
-episodes from recorded option-premium price paths, whereas the live runner
-observes crude futures ticks. Those inputs are not interchangeable: a
-profitable put premium path is not a short futures path, and the sampling
-cadence and ATR can differ. This is a paper execution change, not a retrained
-or validated option-specific policy. Balanced, timestamped futures training
-data, an options-aware risk model, and chronological holdout evaluation are
-needed before interpreting its results; paper profits do not guarantee future
-profitability.
+The selected futures model and holdout report use sampled crude futures prices,
+not option-premium paths. The replay is experimental and does not guarantee
+profitability or validate live execution. Review the report's limitations and
+validate costs, daily limits, and an untouched later period before considering
+any deployment.
 `CrudePPOEnv` is a separate discrete CE/PE replay experiment and is not the
 environment used by the paper runner. Its trade-level training pipeline uses
 saved observation normalization, which must accompany its own models.

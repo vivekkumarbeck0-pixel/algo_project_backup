@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from crude_ppo_paper_runner import (
-    AngelOptionQuoteSource,
     BarAtr,
     FuturesTickRecorder,
     PaperRunner,
@@ -335,7 +334,6 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
     monkeypatch.setattr(module, "PpoSheetSink", lambda: None)
     monkeypatch.setattr(module, "resolve_front_month_token", lambda: "123")
     monkeypatch.setattr(module, "seed_atr_from_history", lambda *args: False)
-    monkeypatch.setattr(module, "make_live_option_quote_source", lambda: object())
     monkeypatch.setattr(module, "load_policy", policy_loader)
     monkeypatch.setattr(module, "angel_ticks", ticks)
 
@@ -346,42 +344,10 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
     assert policy_paths == [default_model_path()]
     assert runner_configs[0]["sampling_seconds"] == 10
     assert runner_configs[0]["engine_config"].confirmed_reversal_exit
+    assert "option_quote_source" not in runner_configs[0]
 
 
-def test_option_quote_source_resolves_atm_leg_and_requires_fresh_quote():
-    class Reader:
-        def find_option_token(self, underlying, strike, right, **kwargs):
-            assert (underlying, strike, right) == ("CRUDEOIL", 8150.0, "PE")
-            assert kwargs == {"instrument_type": "OPTFUT", "exchange": "MCX"}
-            return {"token": "pe-token", "symbol": "CRUDEOIL15NOV268150PE", "expiry": "15NOV2026"}
-
-    class Store:
-        def __init__(self):
-            self.subscriptions = []
-            self.quotes = {}
-
-        def ensure_subscribed(self, token, exchange):
-            self.subscriptions.append((token, exchange))
-            return True
-
-        def get(self, token, max_age):
-            return self.quotes.get(token)
-
-    store = Store()
-    store.quotes["pe-token"] = {"ltp": 42.5}
-    source = AngelOptionQuoteSource(store, Reader())
-
-    contract, price, reason = source.prepare(8126.0, "PE")
-
-    assert contract["strike"] == 8150.0
-    assert contract["right"] == "PE" and contract["lot_size"] == 100
-    assert price == pytest.approx(42.5) and reason is None
-    assert store.subscriptions == [("pe-token", "MCX")]
-    store.quotes.clear()
-    assert source.quote(contract) is None
-
-
-def test_ppo_sheet_adds_option_fields_to_existing_worksheet(monkeypatch):
+def test_ppo_sheet_keeps_futures_trade_data_and_legacy_option_columns_blank(monkeypatch):
     import sheets_logger
 
     class Worksheet:
@@ -417,46 +383,41 @@ def test_ppo_sheet_adds_option_fields_to_existing_worksheet(monkeypatch):
 
     monkeypatch.setattr(sheets_logger, "get_gspread_client", Client)
 
-    assert sheets_logger.log_ppo_trade({"Option Side": "CE", "Strike": 8100})
+    futures_row = ShadowLogWriter._sheet_row(
+        {
+            "timestamp": "2026-10-26T10:01:00+05:30",
+            "entry_timestamp": "2026-10-26T10:00:00+05:30",
+            "side": "LONG",
+            "entry_price": 100.0,
+            "exit_price": 101.0,
+            "signal_price": 101.0,
+            "reason": "take_profit",
+            "gross_pnl_inr": 100.0,
+            "charges_inr": 50.0,
+            "net_pnl_inr": 50.0,
+            "pnl_points": 1.0,
+            "pnl_r": 1.0,
+            "stop_loss": 99.0,
+            "take_profit": 101.0,
+            "trail_active": False,
+            "hold_ticks": 10,
+        }
+    )
+    assert sheets_logger.log_ppo_trade(futures_row)
     assert worksheet.added_columns == len(sheets_logger.PPO_SHEET_COLUMNS) - 15
     assert "Option Side" in worksheet.headers and "Underlying PnL R" in worksheet.headers
-    assert worksheet.rows[0][worksheet.headers.index("Option Side")] == "CE"
+    assert worksheet.rows[0][worksheet.headers.index("Symbol")] == "CRUDEOIL"
+    assert worksheet.rows[0][worksheet.headers.index("Action")] == "LONG"
+    assert worksheet.rows[0][worksheet.headers.index("Option Side")] == ""
+    assert worksheet.rows[0][worksheet.headers.index("Underlying PnL Points")] == 1.0
 
 
-def test_paper_runner_records_actual_option_premium_pnl(tmp_path):
-    class OptionQuoteSource:
-        def __init__(self):
-            self.price = 50.0
-            self.released = []
-
-        def prepare(self, underlying_price, right):
-            return (
-                {
-                    "token": "ce-token",
-                    "symbol": "CRUDEOIL15NOV268100CE",
-                    "right": right,
-                    "strike": 8100.0,
-                    "expiry": "15NOV2026",
-                    "lot_size": 100,
-                },
-                self.price,
-                None,
-            )
-
-        def quote(self, contract):
-            return self.price
-
-        def release(self, contract):
-            self.released.append(contract["token"])
-
-    source = OptionQuoteSource()
+def test_paper_runner_records_futures_price_pnl(tmp_path):
     writer = ShadowLogWriter(tmp_path)
-    actions = iter([HOLD_ACT] * 20 + [[1.0, 0.0, 0.0, 1.0]] * 3)
+    hold_one_rr = [0.5, 0.0, 0.0, 1.0]
+    actions = iter([HOLD_ACT] * 20 + [[1.0, 0.0, 0.0, 1.0], hold_one_rr, hold_one_rr])
     runner = make_per_tick_runner(
-        lambda obs: np.asarray(next(actions)),
-        writer,
-        fixed_atr=2.0,
-        option_quote_source=source,
+        lambda obs: np.asarray(next(actions)), writer, fixed_atr=2.0
     )
     start = datetime(2026, 10, 26, 10, 0)
     entry_events = []
@@ -466,80 +427,46 @@ def test_paper_runner_records_actual_option_premium_pnl(tmp_path):
         if events:
             entry_events = events
     assert entry_events[0]["type"] == "entry"
-    assert entry_events[0]["side"] == "BUY_CE"
-    assert entry_events[0]["entry_price"] == pytest.approx(50.0)
-    assert entry_events[0]["underlying_entry_price"] == pytest.approx(101.0)
+    assert entry_events[0]["side"] == "LONG"
+    assert entry_events[0]["entry_price"] == pytest.approx(101.0)
 
-    source.price = 55.0
-    runner.on_tick(start + timedelta(seconds=21), 103.0)
-    exit_events = runner.on_tick(start + timedelta(seconds=22), 104.0)
+    runner.on_tick(start + timedelta(seconds=21), 102.0)
+    exit_events = runner.on_tick(start + timedelta(seconds=22), 103.0)
 
     assert exit_events[0]["type"] == "exit"
-    assert exit_events[0]["side"] == "BUY_CE"
-    assert exit_events[0]["option_exit_price"] == pytest.approx(55.0)
-    assert exit_events[0]["pnl_points"] == pytest.approx(5.0)
-    assert exit_events[0]["gross_pnl_inr"] == pytest.approx(500.0)
-    assert exit_events[0]["net_pnl_inr"] == pytest.approx(450.0)
-    assert exit_events[0]["underlying_pnl_r"] == pytest.approx(1.5)
-    assert source.released == ["ce-token"]
+    assert exit_events[0]["side"] == "LONG"
+    assert exit_events[0]["entry_price"] == pytest.approx(101.0)
+    assert exit_events[0]["exit_price"] == pytest.approx(103.0)
+    assert exit_events[0]["pnl_points"] == pytest.approx(2.0)
+    assert exit_events[0]["gross_pnl_inr"] == pytest.approx(200.0)
+    assert exit_events[0]["net_pnl_inr"] == pytest.approx(150.0)
     row = ShadowLogWriter._sheet_row(exit_events[0])
-    assert row["Symbol"] == "CRUDEOIL15NOV268100CE"
-    assert row["Action"] == "BUY_CE"
-    assert row["Exit Reason"] == "underlying_take_profit"
-    assert row["Underlying Exit Price"] == pytest.approx(104.0)
+    assert row["Symbol"] == "CRUDEOIL"
+    assert row["Action"] == "LONG"
+    assert row["Exit Reason"] == "take_profit"
+    assert row["Exit Price"] == pytest.approx(103.0)
+    assert row["Underlying Exit Price"] == pytest.approx(103.0)
 
 
-def test_stale_option_quote_at_session_end_is_not_counted_as_pnl(tmp_path):
-    class OptionQuoteSource:
-        price = 50.0
-
-        def prepare(self, underlying_price, right):
-            return (
-                {
-                    "token": "ce-token",
-                    "symbol": "CRUDEOIL15NOV268100CE",
-                    "right": right,
-                    "strike": 8100.0,
-                    "expiry": "15NOV2026",
-                    "lot_size": 100,
-                },
-                self.price,
-                None,
-            )
-
-        def quote(self, contract):
-            return self.price
-
-        def release(self, contract):
-            pass
-
-    source = OptionQuoteSource()
-    actions = iter([HOLD_ACT] * 20 + [[1.0, 0.0, 0.0, 1.0]])
+def test_futures_position_flattens_at_session_end_and_realizes_pnl(tmp_path):
+    actions = iter([HOLD_ACT] * 20 + [LONG_ACT])
     writer = ShadowLogWriter(tmp_path, local_logging=True)
     runner = make_per_tick_runner(
-        lambda obs: np.asarray(next(actions)),
-        writer,
-        fixed_atr=2.0,
-        option_quote_source=source,
+        lambda obs: np.asarray(next(actions)), writer, fixed_atr=2.0
     )
     start = datetime(2026, 10, 26, 10, 0)
     for index, price in enumerate([100.0] * 15 + [100.5] * 5 + [101.0]):
         events = runner.on_tick(start + timedelta(seconds=index), price)
     assert events[0]["type"] == "entry"
 
-    source.price = None
-    runner.on_tick(datetime(2026, 10, 26, 23, 25), 102.0)
+    exit_events = runner.on_tick(datetime(2026, 10, 26, 23, 25), 102.0)
 
     assert runner.engine.side == 0
-    assert writer.trades == 0
-    import json
-
-    event_path = tmp_path / "ppo_paper_events_2026-10-26.jsonl"
-    records = [json.loads(line) for line in event_path.read_text().splitlines()]
-    unpriced = [record for record in records if record["type"] == "unpriced_exit"]
-    assert len(unpriced) == 1
-    assert unpriced[0]["option_pnl_unavailable"] is True
-    assert unpriced[0]["option_exit_price"] is None
+    assert writer.trades == 1
+    assert exit_events[0]["reason"] == "session_end"
+    assert exit_events[0]["pnl_points"] == pytest.approx(1.0)
+    assert exit_events[0]["gross_pnl_inr"] == pytest.approx(100.0)
+    assert exit_events[0]["net_pnl_inr"] == pytest.approx(50.0)
 
 
 def test_runner_processes_ticks_without_per_tick_output(tmp_path, capsys):
