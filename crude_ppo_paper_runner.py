@@ -45,6 +45,7 @@ from crude_tick_policy import (
 IST = ZoneInfo("Asia/Kolkata")
 LOG_DIR = Path(__file__).resolve().parent / "ppo_shadow_logs"
 logger = logging.getLogger("crude_ppo_paper")
+heartbeat_logger = logging.getLogger("crude_option_buyer.ppo_paper")
 MODEL_PATH_ENV = "PPO_MODEL_PATH"
 POLICY_SAMPLE_SECONDS = FUTURES_SAMPLE_SECONDS
 EMA_FAST_PERIOD = 90
@@ -281,6 +282,9 @@ class PaperRunner:
         self._day_r = 0.0
         self._day_net_pnl_inr = 0.0
         self._last_price: float | None = None
+        self._status_price: float | None = None
+        self._status_price_at: float | None = None
+        self._last_policy_intent: int | None = None
         self._entry_timestamp = ""
         self._last_policy_sample_at: datetime | None = None
         self._ema_90: float | None = None
@@ -327,6 +331,8 @@ class PaperRunner:
 
         if not np.isfinite(price) or price <= 0:
             return []
+        self._status_price = price
+        self._status_price_at = time.monotonic()
         day = ts.date().isoformat()
         if day != self._day:
             self._day, self._day_trades, self._day_r = day, 0, 0.0
@@ -377,6 +383,7 @@ class PaperRunner:
             )
         action = np.clip(np.asarray(self.policy(observation), dtype=np.float32).reshape(-1), 0.0, 1.0)
         intent = map_action(action)[0]
+        self._last_policy_intent = intent
         if (
             self.engine.side == FLAT
             and intent != FLAT
@@ -416,6 +423,28 @@ class PaperRunner:
         )
         self._emit(ts, events)
         return events
+
+    def log_heartbeat(self) -> None:
+        price = "unavailable"
+        if self._status_price is not None and self._status_price_at is not None:
+            price = f"{self._status_price:.2f} age={time.monotonic() - self._status_price_at:.0f}s"
+        if self.fixed_atr is not None:
+            atr = "fixed"
+        else:
+            assert self.atr_source is not None
+            readiness = "ready" if self.atr_source.value is not None and self.atr_source.value > 0 else "waiting"
+            atr = f"{readiness}:{len(self.atr_source._ranges)}/{self.atr_source.period}"
+        side_names = {-1: "SHORT", 0: "FLAT", 1: "LONG"}
+        position = side_names[self.engine.side]
+        unrealized = "n/a"
+        if self.engine.side != FLAT and self._status_price is not None:
+            gross = self.engine.side * (self._status_price - self.engine.entry) * POINT_VALUE_INR
+            unrealized = f"{gross:+.2f}"
+        intent = "none" if self._last_policy_intent is None else side_names[self._last_policy_intent]
+        heartbeat_logger.info(
+            "PPO heartbeat price=%s ATR=%s position=%s unrealized_gross_INR=%s day_net_INR=%.2f intent=%s",
+            price, atr, position, unrealized, self._day_net_pnl_inr, intent,
+        )
 
     def _update_ema_trend(self, price: float) -> None:
         if self._ema_90 is None or self._ema_300 is None:
@@ -497,7 +526,9 @@ def csv_ticks(path: Path) -> Iterator[tuple[datetime, float]]:
             yield datetime.fromisoformat(row["timestamp"]), float(row["price"])
 
 
-def angel_ticks(token: str, exchange: str, poll_seconds: float) -> Iterator[tuple[datetime, float]]:
+def angel_ticks(
+    token: str, exchange: str, poll_seconds: float, on_poll: Callable[[], None] | None = None
+) -> Iterator[tuple[datetime, float]]:
     """Live LTP via the Angel One websocket, independent of the rule engine."""
     from angel_one.smart_stream import get_shared_tick_store
 
@@ -507,6 +538,8 @@ def angel_ticks(token: str, exchange: str, poll_seconds: float) -> Iterator[tupl
         raise RuntimeError("Angel One websocket unavailable; paper runner needs live ticks.")
     last_seen = None
     while True:
+        if on_poll is not None:
+            on_poll()
         store.ensure_subscribed(token, exchange)
         record = store.get(token, max_age=15.0)
         if record is not None and record["received_at"] != last_seen:
@@ -589,7 +622,19 @@ def seed_atr_from_history(atr: BarAtr, token: str, exchange: str) -> bool:
         if client is None:
             logger.warning("PPO ATR history unavailable; live bar warm-up will continue.")
             return False
-        bars = historical_atr_bars(client, token, exchange, atr.bar_seconds, atr.period + 1)
+        for attempt in range(3):
+            try:
+                bars = historical_atr_bars(client, token, exchange, atr.bar_seconds, atr.period + 1)
+                break
+            except Exception as exc:
+                if "exceeding access rate" not in str(exc).lower() or attempt == 2:
+                    raise
+                delay = 3 * (2 ** attempt)
+                logger.warning(
+                    "PPO ATR history rate-limited; retrying in %ds (attempt %d/3).",
+                    delay, attempt + 1,
+                )
+                time.sleep(delay)
         atr.seed(bars)
         if atr.value is None:
             logger.warning(
@@ -619,6 +664,8 @@ def run_live_forever(
         try:
             token = resolve_front_month_token()
             atr = BarAtr(300)
+            if stop_event.wait(2.0):
+                break
             seed_atr_from_history(atr, token, "MCX")
             runner = PaperRunner(
                 load_policy(model_path),
@@ -640,7 +687,16 @@ def run_live_forever(
             else:
                 logger.info("PPO futures tick recording disabled via ENABLE_PPO_FUTURES_RECORDING")
             last_atr_seed_attempt = time.monotonic()
-            for timestamp, price in angel_ticks(token, "MCX", 0.25):
+            last_heartbeat = time.monotonic()
+
+            def heartbeat_on_poll() -> None:
+                nonlocal last_heartbeat
+                now = time.monotonic()
+                if now - last_heartbeat >= 60.0:
+                    runner.log_heartbeat()
+                    last_heartbeat = now
+
+            for timestamp, price in angel_ticks(token, "MCX", 0.25, heartbeat_on_poll):
                 if stop_event.is_set():
                     break
                 if atr.value is None and time.monotonic() - last_atr_seed_attempt >= retry_seconds:

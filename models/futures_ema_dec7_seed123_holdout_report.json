@@ -1,0 +1,96 @@
+{
+  "input": {
+    "atr_not_ready": 1386,
+    "short_segments": 19,
+    "input_rows": 76610,
+    "episodes": 213
+  },
+  "train_days": [
+    "2026-11-11",
+    "2026-11-12",
+    "2026-11-13",
+    "2026-11-16",
+    "2026-11-17",
+    "2026-11-18",
+    "2026-11-19",
+    "2026-11-24",
+    "2026-11-25",
+    "2026-11-26",
+    "2026-11-27",
+    "2026-11-30",
+    "2026-12-01"
+  ],
+  "holdout_days": [
+    "2026-12-02",
+    "2026-12-03",
+    "2026-12-04",
+    "2026-12-07"
+  ],
+  "train_episodes": 160,
+  "holdout_episodes": 53,
+  "timesteps": 500000,
+  "actual_timesteps": 500224,
+  "seed": 123,
+  "cost_points": 0.5,
+  "action_ranges": {
+    "sl_atr": [
+      0.8,
+      1.8
+    ],
+    "target_rr": [
+      1.0,
+      2.0
+    ]
+  },
+  "policy_exit": "two_consecutive_opposite_signals_with_opposite_momentum",
+  "lock_until_sl_tp": false,
+  "ema_trend_filter": true,
+  "ema_min_sep_atr": 0.0,
+  "flat_and_entry_rewards": {
+    "idle_reward": 0.01,
+    "idle_penalty": 0.0,
+    "entry_cost_penalty": 0.05
+  },
+  "reward_shaping": {
+    "loss_multiplier": 1.5,
+    "premature_exit_penalty": 0.2,
+    "take_profit_bonus": 0.5
+  },
+  "sampling_seconds": 10,
+  "metrics": {
+    "intents": {
+      "LONG": 8752,
+      "SHORT": 9501,
+      "FLAT": 274
+    },
+    "total_ticks": 18527,
+    "flat_intent_rate": 0.014789226534247316,
+    "entry_count": 58,
+    "sides": {
+      "LONG": {
+        "trades": 28,
+        "wins": 12,
+        "net_r": -2.8525401503483137,
+        "net_points": -52.0
+      },
+      "SHORT": {
+        "trades": 30,
+        "wins": 14,
+        "net_r": 1.8670360535932526,
+        "net_points": 26.0
+      }
+    },
+    "exit_reasons": {
+      "episode_end": 10,
+      "policy_exit": 11,
+      "take_profit": 15,
+      "stop_loss": 22
+    },
+    "max_drawdown_points": 123.5
+  },
+  "limitations": [
+    "Experimental sampled futures replay; no intrainterval stop fills.",
+    "Per-episode resets, no daily loss/trade limits and different sampling from current paper runner.",
+    "Not validated for live or paper deployment."
+  ]
+}

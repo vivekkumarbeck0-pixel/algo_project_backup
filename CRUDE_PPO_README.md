@@ -18,16 +18,17 @@ Completed PPO paper trades continue to be sent to the `PPO_Paper_Trades` Google
 Sheet tab. Local event and summary files in `ppo_shadow_logs/` are disabled by
 default; use `--local-logs` with `crude_ppo_paper_runner.py` when local
 diagnostic files are needed. This does not remove any existing log files.
-Each received tick also prints its futures price, model action and intent,
-momentum gate result, ATR-normalized momentum and thresholds, ATR, current
-position, daily trade count/PnL, and daily halt status. The `entry_block` field
-identifies why a new entry was not eligible (`policy_hold`, `momentum_mismatch`,
-`max_trades_per_day`, `daily_loss_limit`, `daily_loss_limit_inr`, or
-`position_open`); `none` means the entry gates passed. When the model is not
-evaluated (for example during ATR warm-up or outside market hours), the tick
-instead prints the reason.
-The host also logs when the PPO paper-runner background thread starts; a
-`PPO tick` line confirms that the runner is receiving ticks.
+The background runner logs a `PPO heartbeat` every 60 seconds, even when no
+new ticks arrive. It shows the last futures price and its age, completed ATR
+bars versus the required period, position, unrealized gross PnL in INR, daily
+realized net PnL in INR, and the last raw policy intent before entry filters.
+The price is marked unavailable until a tick arrives; an increasing age
+indicates that the feed may be stale.
+
+At startup the runner waits two seconds before requesting ATR history. An
+Angel One `exceeding access rate` error is retried up to three total attempts,
+with waits of three and six seconds. If history still cannot be loaded, live
+warm-up and the existing periodic history retries continue.
 In paper mode, the initial hard stop stays fixed and trailing/adaptive stop
 tightening is disabled, giving an open trade room to reach its target. The
 PPO can still extend a target or close on an opposite signal, and the original
@@ -286,28 +287,20 @@ trained model and a later unseen-period evaluation. Only candidates emitted by
 the strategy setup are collected; rule failures before a signal is created are
 not included.
 
-### Collect paired CE/PE prices for PPO training
+### Paired CE/PE shadow collection
 
-The live Crude process also writes paired option observations to the separate
-`PPO_Training_Paired_Options` tab in `Crude_Algo_Trade_Logs`. Sheet1 and
-`PPO_Paper_Trades` are not modified. For each normal strategy candidate, it
-subscribes to the same-strike, same-expiry CE and PE and records both LTPs
-approximately every 15 seconds for up to five minutes, together with the
-candidate's futures price and entry features. A row is written only when both
-option quotes are fresh (at most 20 seconds old). The local copy is also
-appended to `data/crude_entry_opportunities.jsonl` as `paired_option_sample`.
+The live Crude process continues to collect same-strike, same-expiry CE and PE
+quotes for each normal strategy candidate, approximately every 15 seconds for
+up to five minutes. Fresh paired samples are appended locally to
+`data/crude_entry_opportunities.jsonl` as `paired_option_sample`; the active
+runner does not append them to the `PPO_Training_Paired_Options` Google Sheet
+tab. This does not affect `PPO_Paper_Trades` or `PPO_Futures_Samples`.
 
 This is shadow-only collection: it does not place orders or change normal-bot
-SL/target behavior. Google Sheets credentials and write access are required;
-the training tab is created when the first paired sample is logged. Rows are
-grouped by `Signal ID`, allowing future CE and PE premium returns to be derived
-from their observed price sequences. Gather sufficient new samples and evaluate
-on a later unseen period before training or using an independent PPO CE/PE
-selector; the existing exit-management model is not automatically retrained.
-The application logs when both contract subscriptions are active and when a
-sample is written to the sheet. Failed subscriptions, queue drops, and failed
-sheet writes are logged explicitly; existing training-sheet headers are extended
-with newly required columns before appending.
+SL/target behavior. The local samples include the candidate's futures price and
+entry features, and are grouped by `Signal ID` so CE and PE premium returns can
+be derived later. The existing exit-management model is not automatically
+retrained.
 
 ## Install the isolated dependencies
 

@@ -1,0 +1,57 @@
+{
+  "input": {
+    "atr_not_ready": 1386,
+    "short_segments": 15,
+    "input_rows": 39465,
+    "episodes": 108
+  },
+  "train_days": [
+    "2026-11-11",
+    "2026-11-12",
+    "2026-11-13",
+    "2026-11-16",
+    "2026-11-17",
+    "2026-11-18",
+    "2026-11-19",
+    "2026-11-24"
+  ],
+  "holdout_days": [
+    "2026-11-25",
+    "2026-11-26"
+  ],
+  "train_episodes": 92,
+  "holdout_episodes": 16,
+  "timesteps": 100000,
+  "actual_timesteps": 100096,
+  "seed": 42,
+  "cost_points": 0.5,
+  "policy_exit": "two_consecutive_opposite_signals_with_opposite_momentum",
+  "sampling_seconds": 10,
+  "metrics": {
+    "intents": {
+      "SHORT": 4047,
+      "LONG": 1125,
+      "FLAT": 460
+    },
+    "sides": {
+      "LONG": {
+        "trades": 2,
+        "wins": 0,
+        "net_r": -0.26454212455140264,
+        "net_points": -8.0
+      },
+      "SHORT": {
+        "trades": 22,
+        "wins": 10,
+        "net_r": -0.37165981267471804,
+        "net_points": -66.0
+      }
+    },
+    "max_drawdown_points": 212.0
+  },
+  "limitations": [
+    "Experimental sampled futures replay; no intrainterval stop fills.",
+    "Per-episode resets, no daily loss/trade limits and different sampling from current paper runner.",
+    "Not validated for live or paper deployment."
+  ]
+}

@@ -152,6 +152,28 @@ def test_paired_option_samples_are_fresh_interval_limited_and_sheet_ready(tmp_pa
     assert sum(record["event"] == "paired_option_sample" for record in saved) == 3
 
 
+def test_paired_option_samples_are_local_without_a_sheet_sink(tmp_path):
+    output = tmp_path / "entry_opportunities.jsonl"
+    collector = CrudeEntryShadowCollector(output)
+    start = datetime(2026, 10, 19, 10, 0, tzinfo=IST)
+    assert collector.sheet_sink is None
+    assert collector.register_option_pair(
+        "signal-1",
+        {"timestamp": start},
+        {"token": "ce-token", "symbol": "CRUDEOIL7000CE", "expiry": "19NOV2026"},
+        {"token": "pe-token", "symbol": "CRUDEOIL7000PE", "expiry": "19NOV2026"},
+    )
+
+    assert collector.record_option_tick(start, "ce-token", 120.0) == 0
+    assert collector.record_option_tick(start, "pe-token", 90.0) == 1
+
+    records = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["event"] == "paired_option_sample"
+    assert records[0]["CE LTP"] == 120.0
+    assert records[0]["PE LTP"] == 90.0
+
+
 def test_paired_option_capture_rejects_different_expiries(tmp_path):
     collector = CrudeEntryShadowCollector(tmp_path / "entry_opportunities.jsonl")
     assert not collector.register_option_pair(

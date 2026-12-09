@@ -1,0 +1,101 @@
+{
+  "input": {
+    "atr_not_ready": 1386,
+    "short_segments": 16,
+    "input_rows": 40687,
+    "episodes": 111
+  },
+  "train_days": [
+    "2026-11-11",
+    "2026-11-12",
+    "2026-11-13",
+    "2026-11-16",
+    "2026-11-17",
+    "2026-11-18",
+    "2026-11-19",
+    "2026-11-24"
+  ],
+  "holdout_days": [
+    "2026-11-25",
+    "2026-11-26"
+  ],
+  "train_episodes": 92,
+  "holdout_episodes": 19,
+  "timesteps": 100000,
+  "actual_timesteps": 100096,
+  "seed": 42,
+  "cost_points": 0.5,
+  "policy_exit": "disabled",
+  "lock_until_sl_tp": true,
+  "reward_shaping": {
+    "loss_multiplier": 1.5,
+    "premature_exit_penalty": 0.25,
+    "take_profit_bonus": 0.5
+  },
+  "sampling_seconds": 10,
+  "metrics": {
+    "intents": {
+      "SHORT": 6388,
+      "LONG": 162,
+      "FLAT": 271
+    },
+    "sides": {
+      "LONG": {
+        "trades": 1,
+        "wins": 0,
+        "net_r": -1.0553846155794557,
+        "net_points": -24.5
+      },
+      "SHORT": {
+        "trades": 20,
+        "wins": 10,
+        "net_r": -0.5142992164894225,
+        "net_points": -25.0
+      }
+    },
+    "exit_reasons": {
+      "episode_end": 17,
+      "stop_loss": 4
+    },
+    "max_drawdown_points": 227.5
+  },
+  "limitations": [
+    "Experimental sampled futures replay; no intrainterval stop fills.",
+    "Per-episode resets, no daily loss/trade limits and different sampling from current paper runner.",
+    "Not validated for live or paper deployment."
+  ],
+  "snapshot_sha256": "de56dbd42993c6872c6e2633b2aefe4f7f09d09a549e87652c7ba010145fafdb",
+  "baseline_comparison": {
+    "model": "futures_confirmed_reversal_01.zip",
+    "evaluation_lock_until_sl_tp": false,
+    "metrics": {
+      "intents": {
+        "SHORT": 4818,
+        "LONG": 1464,
+        "FLAT": 539
+      },
+      "sides": {
+        "LONG": {
+          "trades": 2,
+          "wins": 0,
+          "net_r": -0.26454212455140264,
+          "net_points": -8.0
+        },
+        "SHORT": {
+          "trades": 28,
+          "wins": 13,
+          "net_r": 0.9483840930376287,
+          "net_points": -45.0
+        }
+      },
+      "exit_reasons": {
+        "episode_end": 16,
+        "take_profit": 1,
+        "policy_exit": 9,
+        "stop_loss": 4
+      },
+      "max_drawdown_points": 212.0
+    },
+    "note": "Baseline and candidate evaluated on the same freshly loaded holdout snapshot under their respective exit rules. Their historical training snapshots may differ."
+  }
+}

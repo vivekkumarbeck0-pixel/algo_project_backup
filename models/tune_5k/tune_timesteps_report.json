@@ -1,0 +1,70 @@
+{
+  "results": [
+    {
+      "timesteps": 5000,
+      "trades": 391,
+      "total_r": -17.295695818546307,
+      "expectancy_r": -0.04423451615996498,
+      "path": "models\\tune_5k\\crude_trading_ppo_5k.zip",
+      "exit_breakdown": {
+        "stop_loss": {
+          "count": 190,
+          "total_r": -165.32142072618618,
+          "avg_r": -0.8701127406641378,
+          "trail_armed": 0
+        },
+        "episode_end": {
+          "count": 146,
+          "total_r": 120.07976469066298,
+          "avg_r": 0.8224641417168698,
+          "trail_armed": 66
+        },
+        "trailing_stop": {
+          "count": 50,
+          "total_r": 19.365121725498366,
+          "avg_r": 0.3873024345099673,
+          "trail_armed": 50
+        },
+        "take_profit": {
+          "count": 5,
+          "total_r": 8.580838491478616,
+          "avg_r": 1.7161676982957232,
+          "trail_armed": 4
+        }
+      }
+    }
+  ],
+  "best": {
+    "timesteps": 5000,
+    "trades": 391,
+    "total_r": -17.295695818546307,
+    "expectancy_r": -0.04423451615996498,
+    "path": "models\\tune_5k\\crude_trading_ppo_5k.zip",
+    "exit_breakdown": {
+      "stop_loss": {
+        "count": 190,
+        "total_r": -165.32142072618618,
+        "avg_r": -0.8701127406641378,
+        "trail_armed": 0
+      },
+      "episode_end": {
+        "count": 146,
+        "total_r": 120.07976469066298,
+        "avg_r": 0.8224641417168698,
+        "trail_armed": 66
+      },
+      "trailing_stop": {
+        "count": 50,
+        "total_r": 19.365121725498366,
+        "avg_r": 0.3873024345099673,
+        "trail_armed": 50
+      },
+      "take_profit": {
+        "count": 5,
+        "total_r": 8.580838491478616,
+        "avg_r": 1.7161676982957232,
+        "trail_armed": 4
+      }
+    }
+  }
+}

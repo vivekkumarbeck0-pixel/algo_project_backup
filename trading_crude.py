@@ -38,10 +38,7 @@ import yfinance as yf
 from config import MCX_CRUDE_FUTURE, settings
 from engine.adaptive_config import AdaptiveConfigReloader
 from engine.crude_outcome_filter import build_live_outcome_features, predict_win_probability
-from crude_entry_shadow_collector import (
-    CrudeEntryShadowCollector,
-    PpoTrainingSheetSink,
-)
+from crude_entry_shadow_collector import CrudeEntryShadowCollector
 from crude_tick_shadow_observer import CrudeTickShadowObserver
 from sheets_logger import log_trade
 
@@ -472,14 +469,10 @@ class CrudeOptionBuyer:
                 logger.exception("Could not start the Crude PPO shadow observer.")
         else:
             logger.info("PPO shadow observer disabled (set ENABLE_PPO_SHADOW=1 to enable).")
-        # Paired CE/PE training data stays on by default; ENABLE_PPO_TRAINING_PAIRS=0 disables it.
-        self._ppo_training_sheet_sink = None
+        # Paired CE/PE quotes remain local shadow data; the active runner does not write them to Sheets.
         self._entry_shadow_collector = None
         if os.getenv("ENABLE_PPO_TRAINING_PAIRS", "1").strip().lower() not in {"0", "false", "no"}:
-            self._ppo_training_sheet_sink = PpoTrainingSheetSink()
-            self._entry_shadow_collector = CrudeEntryShadowCollector(
-                sheet_sink=self._ppo_training_sheet_sink
-            )
+            self._entry_shadow_collector = CrudeEntryShadowCollector()
         else:
             logger.info("PPO training pair collection disabled via ENABLE_PPO_TRAINING_PAIRS.")
 

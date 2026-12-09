@@ -592,6 +592,156 @@ def test_bar_atr_seeds_from_historical_one_minute_candles():
     assert len(bars) == 15 and atr.value is not None and atr.value > 0
 
 
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_seed_atr_retries_rate_limit_with_bounded_backoff(monkeypatch, failures):
+    from types import SimpleNamespace
+    import angel_one.smart_stream as stream
+    import crude_ppo_paper_runner as module
+
+    calls = []
+    waits = []
+
+    def history(*args):
+        calls.append(args)
+        if len(calls) <= failures:
+            raise RuntimeError("Access denied because of exceeding access rate")
+        return [(102.0, 100.0, 101.0)] * 2
+
+    monkeypatch.setattr(stream, "get_shared_tick_store", lambda: SimpleNamespace(_client=object()))
+    monkeypatch.setattr(module, "historical_atr_bars", history)
+    monkeypatch.setattr(module.time, "sleep", waits.append)
+    atr = BarAtr(period=2)
+
+    assert module.seed_atr_from_history(atr, "T", "MCX") is (failures < 3)
+    assert len(calls) == min(failures + 1, 3)
+    assert waits == [3, 6][:min(failures, 2)]
+    assert (atr.value is not None) is (failures < 3)
+
+
+def test_seed_atr_does_not_retry_other_errors(monkeypatch):
+    from types import SimpleNamespace
+    import angel_one.smart_stream as stream
+    import crude_ppo_paper_runner as module
+
+    calls = []
+    waits = []
+
+    def history(*args):
+        calls.append(args)
+        raise RuntimeError("invalid credentials")
+
+    monkeypatch.setattr(stream, "get_shared_tick_store", lambda: SimpleNamespace(_client=object()))
+    monkeypatch.setattr(module, "historical_atr_bars", history)
+    monkeypatch.setattr(module.time, "sleep", waits.append)
+
+    assert not module.seed_atr_from_history(BarAtr(), "T", "MCX")
+    assert len(calls) == 1
+    assert waits == []
+
+
+def test_heartbeat_shows_warmup_raw_intent_and_position_pnl(monkeypatch, tmp_path, caplog):
+    import logging
+    import crude_ppo_paper_runner as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    atr = BarAtr(period=2)
+    runner = make_per_tick_runner(
+        lambda obs: np.asarray(LONG_ACT), ShadowLogWriter(tmp_path), atr_source=atr
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+    with caplog.at_level(logging.INFO, logger="crude_option_buyer.ppo_paper"):
+        runner.log_heartbeat()
+        assert "price=unavailable ATR=waiting:0/2 position=FLAT" in caplog.text
+        assert "intent=none" in caplog.text
+
+        atr.seed([(102.0, 100.0, 101.0)])
+        runner.on_tick(start, 100.0)
+        runner.log_heartbeat()
+        assert "price=100.00 age=0s ATR=waiting:1/2" in caplog.text
+
+        atr.seed([(100.0, 100.0, 100.0)] * 2)
+        runner.log_heartbeat()
+        assert "ATR=waiting:2/2" in caplog.text
+
+        atr.seed([(102.0, 100.0, 101.0)] * 2)
+        runner.on_tick(start + timedelta(seconds=1), 100.0)
+        runner.log_heartbeat()
+        assert "ATR=ready:2/2 position=FLAT" in caplog.text
+        assert "intent=LONG" in caplog.text  # Raw intent was blocked by the EMA filter.
+
+        runner.engine.step(100.0, 2.0, LONG_ACT)
+        runner.on_tick(start + timedelta(seconds=2), 101.0)
+        clock[0] = 105.0
+        runner.log_heartbeat()
+        assert "age=5s ATR=ready:2/2 position=LONG unrealized_gross_INR=+100.00" in caplog.text
+
+
+def test_heartbeat_reports_short_position_pnl(tmp_path, caplog):
+    import logging
+
+    runner = make_per_tick_runner(
+        lambda obs: np.asarray(HOLD_ACT), ShadowLogWriter(tmp_path), fixed_atr=2.0
+    )
+    runner.engine.step(100.0, 2.0, SHORT_ACT)
+    runner.on_tick(datetime(2026, 10, 26, 10, 0), 99.0)
+    with caplog.at_level(logging.INFO, logger="crude_option_buyer.ppo_paper"):
+        runner.log_heartbeat()
+    assert "position=SHORT unrealized_gross_INR=+100.00" in caplog.text
+
+
+def test_angel_ticks_polls_heartbeat_without_new_ticks(monkeypatch):
+    from types import SimpleNamespace
+    import angel_one.smart_stream as stream
+    import crude_ppo_paper_runner as module
+
+    polls = []
+    records = iter([None, None, {"received_at": 1, "ltp": 100.0}])
+    store = SimpleNamespace(ensure_subscribed=lambda *args: None, get=lambda *a, **k: next(records))
+    monkeypatch.setattr(stream, "get_shared_tick_store", lambda: store)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+
+    ticks = module.angel_ticks("T", "MCX", 0.25, lambda: polls.append(True))
+    assert next(ticks)[1] == 100.0
+    assert len(polls) == 3
+
+
+def test_live_heartbeat_interval_and_startup_delay(monkeypatch, caplog):
+    import logging
+    import threading
+    import crude_ppo_paper_runner as module
+
+    clock = [0.0]
+    waits = []
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: waits.append(seconds) or stop.is_set())
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "PpoSheetSink", lambda: None)
+    monkeypatch.setattr(module, "resolve_front_month_token", lambda: "T")
+    monkeypatch.setattr(module, "seed_atr_from_history", lambda *args: False)
+    monkeypatch.setattr(module, "load_policy", lambda path: lambda obs: np.asarray(HOLD_ACT))
+    monkeypatch.setenv("ENABLE_PPO_FUTURES_RECORDING", "0")
+
+    def ticks(token, exchange, poll_seconds, on_poll):
+        clock[0] = 59.0
+        on_poll()
+        assert "PPO heartbeat" not in caplog.text
+        clock[0] = 60.0
+        on_poll()
+        yield datetime(2026, 10, 26, 10, 0), 100.0
+        clock[0] = 120.0
+        on_poll()
+        stop.set()
+
+    monkeypatch.setattr(module, "angel_ticks", ticks)
+    with caplog.at_level(logging.INFO, logger="crude_option_buyer.ppo_paper"):
+        module.run_live_forever(stop_event=stop)
+    assert waits[0] == 2.0
+    assert caplog.text.count("PPO heartbeat") == 2
+    assert "price=unavailable" in caplog.text
+    assert "price=100.00 age=60s" in caplog.text
+
+
 def test_bar_atr_seed_replaces_previous_history():
     atr = BarAtr(bar_seconds=60, period=2)
     atr.seed([(110.0, 100.0, 105.0), (115.0, 105.0, 110.0)])

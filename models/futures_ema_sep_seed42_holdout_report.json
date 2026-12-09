@@ -1,0 +1,90 @@
+{
+  "input": {
+    "atr_not_ready": 1386,
+    "short_segments": 16,
+    "input_rows": 47986,
+    "episodes": 132
+  },
+  "train_days": [
+    "2026-11-11",
+    "2026-11-12",
+    "2026-11-13",
+    "2026-11-16",
+    "2026-11-17",
+    "2026-11-18",
+    "2026-11-19",
+    "2026-11-24"
+  ],
+  "holdout_days": [
+    "2026-11-25",
+    "2026-11-26",
+    "2026-11-27"
+  ],
+  "train_episodes": 92,
+  "holdout_episodes": 40,
+  "timesteps": 300000,
+  "actual_timesteps": 300032,
+  "seed": 42,
+  "cost_points": 0.5,
+  "action_ranges": {
+    "sl_atr": [
+      0.8,
+      1.8
+    ],
+    "target_rr": [
+      1.0,
+      2.0
+    ]
+  },
+  "policy_exit": "two_consecutive_opposite_signals_with_opposite_momentum",
+  "lock_until_sl_tp": false,
+  "ema_trend_filter": true,
+  "ema_min_sep_atr": 0.5,
+  "flat_and_entry_rewards": {
+    "idle_reward": 0.01,
+    "idle_penalty": 0.0,
+    "entry_cost_penalty": 0.05
+  },
+  "reward_shaping": {
+    "loss_multiplier": 1.5,
+    "premature_exit_penalty": 0.2,
+    "take_profit_bonus": 0.5
+  },
+  "sampling_seconds": 10,
+  "metrics": {
+    "intents": {
+      "SHORT": 9222,
+      "LONG": 4342,
+      "FLAT": 507
+    },
+    "total_ticks": 14071,
+    "flat_intent_rate": 0.03603155426053586,
+    "entry_count": 9,
+    "sides": {
+      "LONG": {
+        "trades": 1,
+        "wins": 0,
+        "net_r": -0.31754032265746945,
+        "net_points": -4.5
+      },
+      "SHORT": {
+        "trades": 8,
+        "wins": 5,
+        "net_r": 3.095387447073617,
+        "net_points": 51.0
+      }
+    },
+    "exit_reasons": {
+      "episode_end": 2,
+      "take_profit": 4,
+      "policy_exit": 1,
+      "stop_loss": 2
+    },
+    "max_drawdown_points": 30.0
+  },
+  "limitations": [
+    "Experimental sampled futures replay; no intrainterval stop fills.",
+    "Per-episode resets, no daily loss/trade limits and different sampling from current paper runner.",
+    "Not validated for live or paper deployment."
+  ]
+}
