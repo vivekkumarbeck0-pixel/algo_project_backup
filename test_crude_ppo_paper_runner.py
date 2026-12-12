@@ -1,5 +1,7 @@
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -13,9 +15,23 @@ from crude_ppo_paper_runner import (
     ShadowLogWriter,
     default_model_path,
     load_policy,
+    load_v2_model_config,
+    load_v2_scaler,
 )
 from crude_tick_env import CrudeTradingEnv, TradingRewardConfig, shape_trade_reward
-from crude_tick_policy import EngineConfig, OBSERVATION_SIZE, TickFeatureBuilder, TradeEngine, map_action
+from crude_tick_policy import (
+    EngineConfig,
+    FEATURE_NAMES_V2,
+    MARKET_CONTEXT_FEATURE_NAMES,
+    OBSERVATION_SIZE,
+    OBSERVATION_SIZE_V2,
+    RollingFeatureScaler,
+    TickFeatureBuilder,
+    TradeEngine,
+    futures_v2_engine_config,
+    load_futures_v2_config,
+    map_action,
+)
 
 LONG_ACT = [1.0, 0.0, 1.0, 1.0]  # long, 1.0 ATR (minimum) stop, 4R target
 SHORT_ACT = [0.0, 0.0, 1.0, 1.0]
@@ -42,6 +58,166 @@ def test_default_model_accepts_its_twenty_feature_observation():
     policy = load_policy(default_model_path())
     action = policy(np.zeros(OBSERVATION_SIZE + 1, dtype=np.float32))
     assert action.shape == (4,)
+
+
+def _v2_runner_config(*, warmup_samples=1, max_gap=5):
+    config = load_futures_v2_config()
+    config["sampling"].update(
+        min_interval_seconds=1,
+        max_interval_seconds=3,
+        move_threshold_atr=0.1,
+        max_feed_gap_seconds=max_gap,
+        jump_atr_multiplier=3.5,
+        jump_rearm_samples=2,
+        warmup_samples=warmup_samples,
+    )
+    config["scaler"].update(window_size=5, min_samples=2)
+    return config
+
+
+def _seed_scaler(config):
+    scaler = RollingFeatureScaler(**config["scaler"])
+    scaler.transform_then_update(np.ones(len(MARKET_CONTEXT_FEATURE_NAMES)))
+    scaler.transform_then_update(np.ones(len(MARKET_CONTEXT_FEATURE_NAMES)) * 2)
+    return scaler
+
+
+def test_v2_runner_observation_and_raw_tick_stop_safety_on_jump(tmp_path):
+    config = _v2_runner_config()
+    observations = []
+
+    def policy(observation):
+        observations.append(observation.copy())
+        return np.asarray(LONG_ACT)
+
+    runner = PaperRunner(
+        policy,
+        ShadowLogWriter(tmp_path),
+        fixed_atr=2.0,
+        engine_config=futures_v2_engine_config(),
+        observation_version="v2",
+        scaler=_seed_scaler(config),
+        v2_config=config,
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+    assert runner.on_tick(start, 100.0, volume=10, oi=1000) == []
+    entry = runner.on_tick(start + timedelta(seconds=1), 101.0, volume=15, oi=1004)
+
+    assert entry[0]["type"] == "entry" and runner.engine.side == 1
+    assert observations[-1].shape == (OBSERVATION_SIZE_V2 + 1,)
+    assert runner.engine.config.trailing_enabled
+
+    # This adverse >3.5 ATR tick is flagged for entries but still hits the live stop.
+    exit_events = runner.on_tick(start + timedelta(seconds=2), 90.0, volume=18, oi=1001)
+    assert len(exit_events) == 1
+    assert exit_events[0]["reason"] == "stop_loss"
+    assert runner.engine.side == 0
+    assert runner._jump_guard_active
+    assert len(observations) == 2
+
+
+def test_v2_gap_resets_warmup_and_stale_poll_blocks_entries(tmp_path):
+    config = _v2_runner_config(warmup_samples=2, max_gap=5)
+    observations = []
+    runner = PaperRunner(
+        lambda observation: (observations.append(observation.copy()) or np.asarray(LONG_ACT)),
+        ShadowLogWriter(tmp_path),
+        fixed_atr=2.0,
+        engine_config=futures_v2_engine_config(),
+        observation_version="v2",
+        scaler=_seed_scaler(config),
+        v2_config=config,
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+    assert runner.on_tick(start, 100.0) == []
+    assert runner._samples_since_reset == 1 and not observations
+    runner.notify_feed_poll(runner._last_tick_monotonic + 6)
+    assert runner._feed_stale_reset
+    assert runner.on_tick(start + timedelta(seconds=10), 100.2) == []
+    assert runner._samples_since_reset == 1 and not observations
+
+
+def test_v2_trail_active_state_is_reflected_in_paper_exit_logging(tmp_path):
+    runner = PaperRunner(
+        lambda _observation: np.asarray(HOLD_ACT),
+        ShadowLogWriter(tmp_path),
+        fixed_atr=2.0,
+        engine_config=futures_v2_engine_config(),
+        observation_version="v2",
+        scaler=_seed_scaler(_v2_runner_config()),
+        v2_config=_v2_runner_config(),
+    )
+    entry = runner.engine.step(
+        100.0, 2.0, np.asarray(LONG_ACT), momentum=(1.0, 1.0)
+    )[0]
+    assert entry["type"] == "entry"
+    events = runner.engine.check_price(entry["take_profit"] + 0.1)
+
+    assert events[0]["reason"] == "take_profit"
+    assert events[0]["trail_active"] is True
+    runner._emit(datetime(2026, 10, 26, 10, 0), events)
+    row = ShadowLogWriter._sheet_row(events[0])
+    assert row["Trail Active"] is True
+    assert row["Gross PnL Points"] > row["Underlying PnL Points"]
+
+
+def test_v2_model_and_scaler_metadata_must_match_observation_contract(monkeypatch, tmp_path):
+    import numpy_ppo
+
+    model_path = tmp_path / "models" / "ppo_futures_v2" / "candidate.zip"
+    model_path.parent.mkdir(parents=True)
+    model_path.write_bytes(b"fake")
+    config = _v2_runner_config()
+    scaler = RollingFeatureScaler(**config["scaler"])
+    for value in (np.ones(7), np.ones(7) * 2):
+        scaler.transform_then_update(value)
+    model_path.with_name("candidate_scaler.json").write_text(
+        json.dumps(scaler.state_dict()), encoding="utf-8"
+    )
+    metadata = {
+        "schema_version": 2,
+        "observation_version": "v2",
+        "observation_features": list(FEATURE_NAMES_V2) + ["pending_reversal_fraction"],
+        "scaler_file": "candidate_scaler.json",
+    }
+    model_path.with_name("candidate_metadata.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    fake_model = SimpleNamespace(
+        observation_space=SimpleNamespace(shape=(OBSERVATION_SIZE_V2 + 1,)),
+        predict=lambda observation, deterministic: (np.asarray(HOLD_ACT), None),
+    )
+    monkeypatch.setattr(numpy_ppo, "load_numpy_policy", lambda _path: fake_model)
+
+    loaded_scaler = load_v2_scaler(model_path, config)
+    action = load_policy(model_path, "v2")(np.zeros(OBSERVATION_SIZE_V2 + 1))
+    assert len(loaded_scaler.state_dict()["values"]) == 2
+    assert action.shape == (4,)
+
+    metadata["observation_features"][0] = "wrong_feature"
+    model_path.with_name("candidate_metadata.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="observation contract"):
+        load_policy(model_path, "v2")
+
+
+def test_v2_runner_loads_the_model_specific_experiment_config(tmp_path):
+    model_path = tmp_path / "candidate.zip"
+    config = _v2_runner_config()
+    config["engine"]["tp_rr_bounds"] = [1.1, 1.1]
+    config["engine"]["trail_activation_r"] = None
+    config["engine"]["trail_activation_points"] = 12.0
+    config_path = tmp_path / "candidate_config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    model_path.with_name("candidate_metadata.json").write_text(
+        json.dumps({"config_file": config_path.name}), encoding="utf-8"
+    )
+
+    loaded = load_v2_model_config(model_path)
+
+    assert loaded["engine"]["tp_rr_bounds"] == [1.1, 1.1]
+    assert loaded["engine"]["trail_activation_r"] is None
 
 
 def test_runner_samples_every_ten_seconds_and_uses_ema_entry_filter(tmp_path):
@@ -99,7 +275,9 @@ def test_runner_exits_after_two_opposite_signals_with_opposite_momentum(tmp_path
 
 
 def test_long_take_profit_with_slippage():
-    engine = TradeEngine(EngineConfig(slippage_points=0.1))
+    engine = TradeEngine(
+        EngineConfig(slippage_points=0.1, sl_atr_bounds=(1.0, 1.0))
+    )
     assert engine.step(100.0, 1.0, LONG_ACT)[0]["type"] == "entry"
     assert engine.entry == pytest.approx(100.1)
     assert engine.risk == pytest.approx(1.0)
@@ -119,7 +297,14 @@ def test_short_stop_and_stop_never_loosens():
 
 
 def test_trailing_stop_locks_profit():
-    engine = TradeEngine(EngineConfig(trail_activation_points=1.5, trail_breakeven_buffer_points=0.5))
+    engine = TradeEngine(
+        EngineConfig(
+            sl_atr_bounds=(1.0, 1.0),
+            tp_rr_bounds=(3.0, 3.0),
+            trail_activation_points=1.5,
+            trail_breakeven_buffer_points=0.5,
+        )
+    )
     engine.step(100.0, 1.0, [1.0, 0.0, 1.0, 0.0])  # 1.0 risk, 0.5R trail
     engine.step(101.4, 1.0, [0.5, 0.0, 1.0, 0.0])
     assert not engine.trail_active and engine.sl == pytest.approx(99.0)
@@ -131,7 +316,9 @@ def test_trailing_stop_locks_profit():
 
 
 def test_trail_stays_inactive_below_fixed_activation_points():
-    engine = TradeEngine()  # default 12 point activation
+    engine = TradeEngine(
+        EngineConfig(sl_atr_bounds=(1.0, 1.0), tp_rr_bounds=(3.0, 3.0))
+    )  # default 12 point activation
     engine.step(100.0, 1.0, [1.0, 0.0, 1.0, 0.0])
     engine.step(100.0 + 1.5, 1.0, [0.5, 0.0, 1.0, 0.0])  # past +1R, below +12 points
     assert not engine.trail_active and engine.sl == pytest.approx(99.0)
@@ -160,14 +347,28 @@ def test_paper_mode_without_trailing_keeps_initial_stop_and_can_reach_target(
 
 
 def test_trail_jumps_to_breakeven_on_activation_then_ratchets_long():
-    engine = TradeEngine(EngineConfig(trail_activation_points=2.0, trail_breakeven_buffer_points=1.0))
+    engine = TradeEngine(
+        EngineConfig(
+            sl_atr_bounds=(1.0, 1.0),
+            tp_rr_bounds=(5.0, 5.0),
+            trail_activation_points=2.0,
+            trail_breakeven_buffer_points=1.0,
+        )
+    )
     engine.step(100.0, 1.0, [1.0, 0.0, 1.0, 1.0])  # risk 1.0, 1R trail gap
     engine.step(102.0, 1.0, [0.5, 0.0, 1.0, 1.0])
     assert engine.trail_active and engine.sl == pytest.approx(101.0)  # entry + buffer
 
 
 def test_trail_ratchets_only_upward_long():
-    engine = TradeEngine(EngineConfig(trail_activation_points=2.0, trail_breakeven_buffer_points=1.0))
+    engine = TradeEngine(
+        EngineConfig(
+            sl_atr_bounds=(1.0, 1.0),
+            tp_rr_bounds=(5.0, 5.0),
+            trail_activation_points=2.0,
+            trail_breakeven_buffer_points=1.0,
+        )
+    )
     engine.step(100.0, 1.0, [1.0, 0.0, 1.0, 0.0])  # 0.5R gap
     levels = []
     for price in (102.0, 103.0, 102.6):
@@ -178,7 +379,14 @@ def test_trail_ratchets_only_upward_long():
 
 
 def test_trail_ratchets_only_downward_short():
-    engine = TradeEngine(EngineConfig(trail_activation_points=2.0, trail_breakeven_buffer_points=1.0))
+    engine = TradeEngine(
+        EngineConfig(
+            sl_atr_bounds=(1.0, 1.0),
+            tp_rr_bounds=(3.0, 3.0),
+            trail_activation_points=2.0,
+            trail_breakeven_buffer_points=1.0,
+        )
+    )
     engine.step(100.0, 1.0, [0.0, 0.0, 1.0, 0.0])
     engine.step(98.0, 1.0, [0.5, 0.0, 1.0, 0.0])
     assert engine.trail_active and engine.sl == pytest.approx(98.5)
@@ -778,16 +986,23 @@ def test_sheet1_rows_become_episodes(monkeypatch):
 
 def test_min_target_rr_and_breakeven_jump_on_trail_activation():
     from crude_tick_policy import map_action
-    assert map_action([1.0, 0.5, 0.0, 0.5])[2] == pytest.approx(1.5)
-    engine = TradeEngine(EngineConfig(trail_activation_points=1.0, trail_breakeven_buffer_points=0.25))
+    assert map_action([1.0, 0.5, 0.0, 0.5])[2] == pytest.approx(1.0)
+    engine = TradeEngine(
+        EngineConfig(
+            sl_atr_bounds=(1.0, 1.0),
+            tp_rr_bounds=(3.0, 3.0),
+            trail_activation_points=1.0,
+            trail_breakeven_buffer_points=0.25,
+        )
+    )
     engine.step(100.0, 1.0, [1.0, 0.0, 1.0, 1.0])  # risk 1.0, loosest 1R trail gap
     engine.step(101.0, 1.0, [0.5, 0.0, 1.0, 1.0])  # +1 point arms the trail
     assert engine.trail_active and engine.sl == pytest.approx(100.25)
 
 
-def test_min_stop_is_one_atr_and_ranges_are_configurable():
+def test_default_min_stop_and_custom_ranges_are_configurable():
     from crude_tick_policy import map_action
-    assert map_action([0.5, 0.0, 0.0, 0.0])[1] == pytest.approx(1.0)
+    assert map_action([0.5, 0.0, 0.0, 0.0])[1] == pytest.approx(0.8)
     assert map_action([0.5, 0.0, 0.0, 0.0], sl_atr_bounds=(1.5, 2.0))[1] == pytest.approx(1.5)
     engine = TradeEngine(EngineConfig(sl_atr_bounds=(2.0, 3.0), min_entry_momentum_atr=()))
     engine.step(100.0, 1.0, LONG_ACT, momentum=(-5.0, -5.0, -5.0))

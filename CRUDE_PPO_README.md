@@ -29,11 +29,9 @@ At startup the runner waits two seconds before requesting ATR history. An
 Angel One `exceeding access rate` error is retried up to three total attempts,
 with waits of three and six seconds. If history still cannot be loaded, live
 warm-up and the existing periodic history retries continue.
-In paper mode, the initial hard stop stays fixed and trailing/adaptive stop
-tightening is disabled, giving an open trade room to reach its target. The
-PPO can still extend a target or close on an opposite signal, and the original
-hard stop can still exit first. This paper-runner setting does not change
-training or historical simulation behavior.
+The default legacy paper model retains its fixed hard stop and has trailing
+disabled. A versioned v2 model enables the learned trailing gap and hard
+ratchet; both modes remain paper-only and place no broker orders.
 
 The shared tick engine requires signed momentum of at least 0.05 ATR over
 5 ticks and 0.1 ATR over 20 ticks in the policy's direction. These thresholds
@@ -43,13 +41,16 @@ saved model's action probabilities; retrain and evaluate separately before
 replacing a model, and compare trade counts and net results by direction.
 
 The paper runner loads `models/futures_ema_dec7_seed42.zip` by default;
-`PPO_MODEL_PATH` can select another model. It samples inference every 10
-seconds, enables the EMA trend filter with zero minimum EMA separation in ATR
-units, and exits after two consecutive opposite policy signals with momentum
-supporting the opposite direction. LONG and SHORT positions are simulated
+`PPO_MODEL_PATH` can select another model. Legacy inference samples every 10
+seconds; v2 uses its minimum/maximum move-sampling settings. Both enable the
+EMA trend filter with zero minimum EMA separation in ATR units and exit after
+two consecutive opposite policy signals with momentum supporting the opposite
+direction. LONG and SHORT positions are simulated
 directly in the crude futures contract: entry, exit, stop, target, and PnL all
 use futures prices. The paper calculation uses Rs 100 per futures point and a
-fixed Rs 50 charge per completed trade. It does not resolve option contracts,
+fixed Rs 50 charge per completed legacy trade. V2 uses configured per-fill
+slippage and a Rs 50 cost in the engine, without subtracting that cost twice.
+It does not resolve option contracts,
 read option quotes, or place broker orders. Daily trade and loss limits remain
 active.
 
@@ -62,14 +63,13 @@ any deployment.
 environment used by the paper runner. Its trade-level training pipeline uses
 saved observation normalization, which must accompany its own models.
 
-The background paper runner samples received futures ticks at most once every
-10 seconds and batches them to the separate `PPO_Futures_Samples` worksheet
-in `Crude_Algo_Trade_Logs`. Each row includes the IST timestamp, futures
-price, current bar ATR (blank before ATR is ready), instrument token and
-runner-session ID. Only new observations are collected, not historical data.
-On the first batch each day, rows older than the current day and previous 59
-calendar days are deleted from this tab only. Cleanup does not run without
-new batches. Set `ENABLE_PPO_FUTURES_RECORDING=0` to disable collection.
+The legacy recorder continues to use `PPO_Futures_Samples` with its original
+timestamp/price/ATR/token/session columns. V2 writes to the separate
+`PPO_Futures_Samples_v2` tab and records sampled OHLC, ATR, volume, OI,
+OI-change, sample duration and gap/jump quality flags. V2 samples trigger after
+the configured minimum interval on ATR movement, or at the maximum interval;
+the fixed-time ATR bars remain independent. Both tabs retain their own schema
+and cleanup. Set `ENABLE_PPO_FUTURES_RECORDING=0` to disable collection.
 Failures are logged and batches are retried; the in-memory queue is not durable
 across Render restarts, so buffered samples can be lost. Ambiguous failed
 appends may be duplicated. A full queue is logged and additional samples are
@@ -81,19 +81,43 @@ After collecting at least 10 usable trading days, run on a machine with the
 PPO dependencies installed (not in the running Render web process):
 
 ```powershell
-python train_futures_ppo.py --sheet --model-path .\models\futures_candidate_01
+python train_futures_ppo.py --sheet
 ```
 
-Alternatively export the `PPO_Futures_Samples` worksheet as CSV and use
-`--csv <path>` instead of `--sheet`. The script requires a new output path and
-never overwrites the active model. It splits by whole chronological trading
-days (oldest 80% training, newest 20% holdout), rejects conflicting timestamps,
+Alternatively export either worksheet as CSV and use `--csv <path>` instead
+of `--sheet`. `--sheet` prefers v2 data once it has at least 10 usable trading
+days and automatically falls back to the legacy tab while v2 data accumulates;
+use `--schema-version legacy` or
+`--schema-version v2` to force a sheet version. The v2 configuration is stored in
+`ppo_futures_v2.json`; its default output is `models/ppo_futures_v2/`. Supply a
+new `--model-path` to choose another candidate path; existing model/report
+files are never overwritten. Training writes the versioned model, matching
+past-only rolling-scaler state, observation metadata and holdout report beside
+the checkpoint. The script splits by whole chronological trading
+days within the latest 30 calendar days relative to the newest sample (oldest
+80% training, newest 20% holdout); `--lookback-days` overrides that window.
+Use `--config <path>` for an isolated v2 experiment configuration. The effective
+settings are saved beside that checkpoint and the paper runner loads the
+checkpoint-specific config; the shared `ppo_futures_v2.json` remains unchanged.
+It rejects conflicting timestamps,
 and splits at recording gaps, instrument changes, session restarts and
 day boundaries. It skips samples without a usable ATR and short segments.
 It saves a candidate ZIP and a holdout JSON report with action counts, trade
-count, wins, net points/R by direction, and max drawdown in points. The
-simulation uses each sample's ATR, a 0.5-point round-trip cost, and no
-trailing stop. For a policy exit, two consecutive opposite signals must each
+count, wins, net points/R by direction, and max drawdown in points.
+
+The v2 futures training environment uses 0.8-1.8 ATR initial risk and a
+1.1-1.3 risk/reward target. PPO observes ATR-relative 10-second/sample OHLC,
+volume, OI and OI-change features, plus the active trailing gap and whether the
+trail is armed. The trail arms after 0.75R, then ratchets only in the
+protective direction; raw valid ticks continue to check open-position stops
+even when inference is blocked. Stale gaps reset feature warm-up and pause new
+entries. Price jumps above the configured 3.5 ATR guard are logged, flagged and
+excluded from training; they do not bypass open-position stop checks. Features
+are normalized using only the preceding rolling window, and the saved scaler is
+required by the v2 runner. Rewards use net R after configured costs and
+per-fill slippage. Exact settings are in the versioned JSON and holdout report.
+
+For a policy exit, two consecutive opposite signals must each
 also pass the existing momentum thresholds in the opposite direction. A
 non-confirming sample resets the count; stop-loss, take-profit and episode-end
 exits remain active. The optional `--ema-trend-filter` additionally requires
@@ -111,10 +135,11 @@ training days and 2 holdout days. Treat the candidate as experimental and test
 it on a separate, later 20-day period before considering live use; 30-45
 training days provide more varied regimes.
 
-The experimental futures policy maps stop-loss distance to 0.8-1.8 ATR and
-target distance to 1.0-2.0 R. Its reward gives 0.01 R per flat tick, charges
-0.05 R once when opening a position, and no longer penalizes idling by default.
-The holdout report records these ranges and reward settings.
+The old sample tab and old model checkpoints remain unchanged. The v2 runner
+selects the schema from the model metadata and refuses to start if the matching
+v2 scaler/observation contract is missing or incompatible. To use a candidate,
+point `PPO_MODEL_PATH` or `--model` at its versioned checkpoint; the default
+legacy model remains unchanged until a v2 model is explicitly selected.
 
 To compare this setup against the most recent candidate, keep the same seed,
 timesteps, and chronological holdout split while using a fresh model path:
@@ -135,8 +160,8 @@ position. The policy can still extend its target. The multiplier applies to
 negative net R, the fixed premature penalty applies to policy exits (therefore
 not to locked trades), and the fixed bonus applies only to take-profit exits.
 These settings are added to the flat/entry incentives above and apply only
-during training; neutral defaults for these three flags preserve their prior
-reward shaping. The report records the settings and exit reasons. Net
+during training; the v2 config provides the defaults unless a CLI override is
+given. The report records the settings and exit reasons. Net
 points/R and drawdown remain unshaped execution metrics.
 
 This is an experimental replay, not an automatic model replacement. Episodes

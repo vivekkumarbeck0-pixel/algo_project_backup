@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -5,8 +6,25 @@ import numpy as np
 import pytest
 
 from crude_tick_env import CrudeTradingEnv, TradingRewardConfig, shape_trade_reward
-from crude_tick_policy import EngineConfig, TradeEngine, map_action
-from train_futures_ppo import build_episodes, evaluate, load_csv_rows, run, split_days
+from crude_tick_policy import (
+    EngineConfig,
+    MARKET_CONTEXT_FEATURE_NAMES,
+    RollingFeatureScaler,
+    TradeEngine,
+    futures_v2_engine_config,
+    load_futures_v2_config,
+    map_action,
+)
+from ppo_futures_sheet import HEADERS, V2_HEADERS, V2_WORKSHEET_TITLE, WORKSHEET_TITLE
+from train_futures_ppo import (
+    build_episodes,
+    evaluate,
+    load_csv_rows,
+    load_sheet_rows,
+    _recent_rows,
+    run,
+    split_days,
+)
 
 
 def samples(days=20, samples_per_day=125):
@@ -36,6 +54,138 @@ def test_loader_deduplicates_and_splits_by_whole_dates():
     assert train[0][1][0] == 10 and train[0][1][-1] == pytest.approx(11.24)
 
 
+def test_sheet_auto_mode_falls_back_until_v2_has_enough_usable_days(monkeypatch):
+    import sheets_logger
+
+    legacy_row = samples(days=1, samples_per_day=1)[0]
+    legacy_values = [HEADERS, [legacy_row[name] for name in HEADERS]]
+    v2_row = {
+        **legacy_row,
+        "Open": legacy_row["Price"],
+        "High": str(float(legacy_row["Price"]) + 1),
+        "Low": str(float(legacy_row["Price"]) - 1),
+        "Close": legacy_row["Price"],
+        "Volume": "10",
+        "OI": "1000",
+        "OI_change": "0",
+        "Sample Seconds": "10",
+        "Jump Flag": "FALSE",
+        "Gap Flag": "FALSE",
+    }
+    v2_values = [V2_HEADERS, [v2_row[name] for name in V2_HEADERS]]
+
+    class Sheet:
+        def __init__(self, values):
+            self.values = values
+
+        def get_all_values(self):
+            return self.values
+
+    class Book:
+        def worksheet(self, title):
+            if title == V2_WORKSHEET_TITLE:
+                return Sheet(v2_values)
+            if title == WORKSHEET_TITLE:
+                return Sheet(legacy_values)
+            raise AssertionError(title)
+
+    monkeypatch.setattr(
+        sheets_logger,
+        "get_gspread_client",
+        lambda: SimpleNamespace(open=lambda _name: Book()),
+    )
+
+    rows = load_sheet_rows()
+
+    assert rows == [legacy_row]
+
+
+def test_training_window_defaults_to_latest_calendar_month():
+    rows = samples(days=40, samples_per_day=1)
+
+    recent = _recent_rows(rows, 30)
+
+    assert len(recent) == 30
+    assert recent[0]["Timestamp"].startswith("2026-09-11")
+    assert recent[-1]["Timestamp"].startswith("2026-10-10")
+
+
+def test_rolling_scaler_transforms_before_updating_and_round_trips_state():
+    scaler = RollingFeatureScaler(window_size=3, min_samples=2)
+    first = np.ones(len(MARKET_CONTEXT_FEATURE_NAMES))
+    second = first * 3
+    current = first * 100
+
+    assert np.all(scaler.transform_then_update(first) == 0)
+    assert np.all(scaler.transform_then_update(second) == 0)
+    transformed = scaler.transform_then_update(current)
+    assert transformed == pytest.approx(np.full(len(first), 10.0))
+
+    restored = RollingFeatureScaler(window_size=3, min_samples=2)
+    restored.load_state_dict(scaler.state_dict())
+    following = first * 101
+    assert restored.transform_then_update(following) == pytest.approx(
+        scaler.transform_then_update(following)
+    )
+
+
+def test_v2_samples_build_market_context_and_legacy_rows_fall_back():
+    rows = samples(days=10, samples_per_day=125)
+    for index, row in enumerate(rows):
+        close = float(row["Price"])
+        row.update(
+            {
+                "Open": str(close - 0.1),
+                "High": str(close + 0.4),
+                "Low": str(close - 0.3),
+                "Close": str(close),
+                "Volume": str(100 + index),
+                "OI": str(5000 + index),
+                "OI_change": "1",
+            }
+        )
+    episodes, counts, snapshots = build_episodes(rows, include_scaler_snapshots=True)
+    assert counts["v2_feature_rows"] == len(rows)
+    assert counts.get("legacy_fallback_rows", 0) == 0
+    assert episodes[0][3].shape == (125, len(MARKET_CONTEXT_FEATURE_NAMES))
+    assert episodes[0][3][-1].any()
+    assert snapshots["2026-09-10"]["values"]
+
+    legacy_episodes, legacy_counts = build_episodes(samples(days=10))
+    assert legacy_counts["legacy_fallback_rows"] == 1250
+    assert legacy_episodes[0][3].shape == (125, len(MARKET_CONTEXT_FEATURE_NAMES))
+    assert np.all(legacy_episodes[0][3] == 0)
+
+
+def test_training_excludes_v2_gap_and_jump_quality_rows():
+    rows = samples(days=10, samples_per_day=125)
+    for row in rows:
+        close = float(row["Price"])
+        row.update(
+            {
+                "Open": str(close),
+                "High": str(close + 0.5),
+                "Low": str(close - 0.5),
+                "Close": str(close),
+                "Volume": "10",
+                "OI": "1000",
+                "OI_change": "0",
+                "Jump Flag": "FALSE",
+                "Gap Flag": "FALSE",
+            }
+        )
+    rows[62]["Jump Flag"] = "TRUE"
+    rows[125]["Gap Flag"] = "true"
+
+    episodes, counts = build_episodes(rows)
+
+    assert counts["jump_rows_skipped"] == 1
+    assert counts["gap_rows_skipped"] == 1
+    assert "2026-09-01" not in {episode[0] for episode in episodes}
+    assert "2026-09-02" in {episode[0] for episode in episodes}
+    assert len(episodes) == 9
+
+
 def test_segments_split_on_gaps_restart_token_and_missing_atr():
     rows = samples(days=1, samples_per_day=500)
     for i, row in enumerate(rows):
@@ -44,7 +194,7 @@ def test_segments_split_on_gaps_restart_token_and_missing_atr():
         if i == 125:
             row["ATR"] = ""
     episodes, counts = build_episodes(rows)
-    assert [len(prices) for _, prices, _ in episodes] == [125, 124, 250]
+    assert [len(prices) for _, prices, _, _ in episodes] == [125, 124, 250]
     assert counts["atr_not_ready"] == 1
 
 
@@ -58,7 +208,7 @@ def test_segments_split_on_long_gap_and_token_change(reason):
         for row in rows[125:]:
             row["Token"] = "new-contract"
     episodes, _ = build_episodes(rows)
-    assert [len(prices) for _, prices, _ in episodes] == [125, 125]
+    assert [len(prices) for _, prices, _, _ in episodes] == [125, 125]
 
 
 def test_conflicting_samples_and_insufficient_days_are_rejected():
@@ -94,6 +244,90 @@ def test_per_sample_atr_drives_observation_and_entry():
 def test_default_action_mapping_uses_intraday_risk_ranges():
     assert map_action([0, 0, 0, 0]) == (-1, 0.8, 1.0, 0.5)
     assert map_action([1, 1, 1, 1]) == (1, 1.8, 2.0, 1.0)
+
+
+def test_futures_v2_config_uses_atr_rr_and_enables_trailing():
+    saved = load_futures_v2_config()
+    engine_config = futures_v2_engine_config()
+    assert saved["model_directory"] == "models/ppo_futures_v2"
+    assert engine_config.tp_rr_bounds == pytest.approx((1.1, 1.3))
+    assert engine_config.trailing_enabled
+    assert engine_config.cost_points == pytest.approx(0.5)
+    assert engine_config.slippage_points == pytest.approx(0.25)
+
+    engine = TradeEngine(
+        EngineConfig(**{**engine_config.__dict__, "min_entry_momentum_atr": ()})
+    )
+    entry = engine.step(100.0, 10.0, [1.0, 0.0, 0.0, 0.0], momentum=())[0]
+    assert entry["risk_points"] == pytest.approx(8.0)
+    assert entry["target_rr"] == pytest.approx(1.1)
+    assert entry["take_profit"] - entry["entry_price"] == pytest.approx(
+        entry["risk_points"] * entry["target_rr"]
+    )
+    exit_event = engine.force_close(103.0, "test_close")[0]
+    assert exit_event["pnl_points"] == pytest.approx(2.0)
+    assert exit_event["pnl_r"] == pytest.approx(0.25)
+
+
+def test_v2_observation_includes_trail_active_and_reward_locks_net_profit():
+    engine_config = futures_v2_engine_config()
+    engine_config = EngineConfig(
+        **{
+            **engine_config.__dict__,
+            "min_entry_momentum_atr": (),
+            "trail_activation_r": 0.05,
+            "trail_breakeven_buffer_points": 0.1,
+        }
+    )
+    env = CrudeTradingEnv(
+        [([100.0, 100.0, 101.0, 100.8], 10.0)],
+        engine_config=engine_config,
+        warmup_ticks=1,
+        observation_version="v2",
+    )
+    observation, _ = env.reset()
+    assert env.observation_space.contains(observation)
+    assert observation[-2] == 0.0
+    assert observation[-1] == 0.0
+    long = np.asarray([1.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    env.step(long)
+    observation, _, terminated, _, info = env.step(long)
+    assert not terminated
+    assert observation[-3] == pytest.approx(1.0)
+    assert observation[-2] == 1.0
+    assert observation[-1] == 0.0
+    assert info["events"] == []
+
+    config = TradingRewardConfig(profit_lock_bonus=0.2)
+    locked_win = {"pnl_r": 0.5, "reason": "trailing_stop", "trail_active": True, "hold_ticks": 12}
+    unprotected_win = {"pnl_r": 0.5, "reason": "episode_end", "trail_active": False, "hold_ticks": 12}
+    assert shape_trade_reward(locked_win, config) == pytest.approx(0.7)
+    assert shape_trade_reward(unprotected_win, config) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("side", "activation_price", "next_price", "direction"),
+    [(1, 106.5, 108.0, 1), (-1, 93.5, 92.0, -1)],
+)
+def test_v2_trailing_stop_ratchets_and_cannot_loosen(
+    side, activation_price, next_price, direction
+):
+    base = futures_v2_engine_config()
+    engine = EngineConfig(
+        **{**base.__dict__, "min_entry_momentum_atr": ()}
+    )
+    trade = TradeEngine(engine)
+    entry_action = [1.0 if side > 0 else 0.0, 0.0, 0.0, 0.0]
+    momentum = ()
+    trade.step(100.0, 10.0, entry_action, momentum=momentum)
+    trail_action = [0.5, 0.0, 0.0, 0.0]
+    trade.step(activation_price, 10.0, trail_action, momentum=momentum)
+    assert trade.trail_active
+    first_stop = trade.sl
+
+    widen_action = [0.5, 0.0, 0.0, 1.0]
+    trade.step(next_price, 10.0, widen_action, momentum=momentum)
+    assert direction * (trade.sl - first_stop) >= 0.0
 
 
 def test_flat_reward_and_entry_cost_are_applied_once():
@@ -369,7 +603,7 @@ def test_asymmetric_trade_shaping_is_opt_in_and_reason_specific():
 
 def test_evaluate_reports_sides_and_intents():
     episodes, _ = build_episodes(samples(days=2))
-    env = CrudeTradingEnv([(p, a) for _, p, a in episodes], warmup_ticks=100)
+    env = CrudeTradingEnv([(p, a, context) for _, p, a, context in episodes], warmup_ticks=100, observation_version="v2")
 
     class Model:
         def predict(self, obs, deterministic):
@@ -399,6 +633,8 @@ def test_pipeline_saves_separate_candidate_and_refuses_overwrite(monkeypatch, tm
             self.env = env
             self.num_timesteps = 0
             assert env.engine_config.confirmed_reversal_exit
+            assert env.engine_config.trailing_enabled is (not env.lock_until_sl_tp)
+            assert env.observation_version == "v2"
             training_filters.append((env.ema_trend_filter, env.ema_min_sep_atr))
 
         def learn(self, total_timesteps):
@@ -432,18 +668,40 @@ def test_pipeline_saves_separate_candidate_and_refuses_overwrite(monkeypatch, tm
     assert report["policy_exit"] == "two_consecutive_opposite_signals_with_opposite_momentum"
     assert report["ema_trend_filter"] is False
     assert report["ema_min_sep_atr"] == 0.5
-    assert report["action_ranges"] == {"sl_atr": [0.8, 1.8], "target_rr": [1.0, 2.0]}
+    assert report["config_schema_version"] == 2
+    assert report["observation_version"] == "v2"
+    assert report["action_ranges"] == {
+        "sl_atr": [0.8, 1.8],
+        "target_rr": [1.1, 1.3],
+        "trailing_gap_r": [0.5, 1.0],
+    }
+    assert report["cost_points"] == pytest.approx(0.5)
+    assert report["slippage_points_per_fill"] == pytest.approx(0.25)
     assert report["flat_and_entry_rewards"] == {
         "idle_reward": 0.01, "idle_penalty": 0.0, "entry_cost_penalty": 0.05,
+    }
+    assert training_filters == [(False, 0.5)]
+    assert evaluation_filters == [(False, 0.5), (False, 0.5)]
+    assert report["reward_shaping"] == {
+        "loss_multiplier": 1.25,
+        "premature_exit_penalty": 0.1,
+        "take_profit_bonus": 0.0,
+        "profit_lock_bonus": 0.1,
+        "target_rr": 1.2,
     }
     assert report["metrics"]["total_ticks"] == sum(report["metrics"]["intents"].values())
     assert 0 <= report["metrics"]["flat_intent_rate"] <= 1
     assert report["baseline_comparison"]["model"] == str(tmp_path / "baseline.zip")
     assert report["baseline_comparison"]["metrics"]["total_ticks"] == report["metrics"]["total_ticks"]
-    assert evaluation_filters == [(False, 0.5), (False, 0.5)]
-    assert training_filters == [(False, 0.5)]
     assert path.with_suffix(".zip").exists()
     assert (tmp_path / "candidate_holdout_report.json").exists()
+    assert (tmp_path / "candidate_scaler.json").exists()
+    assert (tmp_path / "candidate_metadata.json").exists()
+    assert (tmp_path / "candidate_config.json").exists()
+    metadata = json.loads(
+        (tmp_path / "candidate_metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata["config_file"] == "candidate_config.json"
     with pytest.raises(FileExistsError):
         run(samples(), path, 100, 42, 0.2)
     experiment = run(
@@ -460,7 +718,7 @@ def test_pipeline_saves_separate_candidate_and_refuses_overwrite(monkeypatch, tm
     assert training_filters == [(False, 0.5), (True, 0.25)]
     assert experiment["reward_shaping"] == {
         "loss_multiplier": 1.5, "premature_exit_penalty": 0.25,
-        "take_profit_bonus": 0.5,
+        "take_profit_bonus": 0.5, "profit_lock_bonus": 0.1, "target_rr": 1.2,
     }
     assert "policy_exit" not in experiment["metrics"]["exit_reasons"]
 
@@ -477,7 +735,7 @@ def test_cli_passes_ema_filter_to_run(monkeypatch, tmp_path):
     import train_futures_ppo
 
     calls = []
-    monkeypatch.setattr(train_futures_ppo, "load_sheet_rows", lambda: [])
+    monkeypatch.setattr(train_futures_ppo, "load_sheet_rows", lambda *_args: [])
     monkeypatch.setattr(train_futures_ppo, "run", lambda *args, **kwargs: calls.append(kwargs) or {})
     monkeypatch.setattr(
         sys, "argv",
@@ -491,6 +749,22 @@ def test_cli_passes_ema_filter_to_run(monkeypatch, tmp_path):
     assert calls[0]["ema_min_sep_atr"] == 0.75
 
 
+def test_v2_training_uses_custom_config_and_allows_point_trail_activation(tmp_path):
+    config = load_futures_v2_config()
+    config["engine"]["tp_rr_bounds"] = [1.1, 1.1]
+    config["engine"]["trail_activation_r"] = None
+    config["engine"]["trail_activation_points"] = 12.0
+    config_path = tmp_path / "rr-experiment.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    engine_config = futures_v2_engine_config(config_path)
+    episodes, _ = build_episodes(samples(days=10), config_path=config_path)
+
+    assert engine_config.tp_rr_bounds == pytest.approx((1.1, 1.1))
+    assert engine_config.trail_activation_r is None
+    assert len(episodes) == 10
+
+
 def test_real_ppo_training_round_trip(tmp_path):
     ppo = pytest.importorskip("stable_baselines3")
     path = tmp_path / "candidate"
@@ -499,9 +773,10 @@ def test_real_ppo_training_round_trip(tmp_path):
     model = ppo.PPO.load(str(path.with_suffix(".zip")))
     episodes, _ = build_episodes(samples(days=1))
     env = CrudeTradingEnv(
-        [(episodes[0][1], episodes[0][2])],
-        engine_config=EngineConfig(confirmed_reversal_exit=True, trailing_enabled=False),
+        [(episodes[0][1], episodes[0][2], episodes[0][3])],
+        engine_config=futures_v2_engine_config(),
         warmup_ticks=100,
+        observation_version="v2",
     )
     observation, _ = env.reset()
     action, _ = model.predict(observation, deterministic=True)

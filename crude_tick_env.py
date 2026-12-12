@@ -17,7 +17,9 @@ from dataclasses import dataclass, replace
 
 from crude_tick_policy import (
     LONG,
-    OBSERVATION_SIZE as TRADING_OBSERVATION_SIZE,
+    MARKET_CONTEXT_FEATURE_NAMES,
+    OBSERVATION_SIZE,
+    OBSERVATION_SIZE_V2,
     SHORT,
     TRAIL_ACTIVATION_POINTS,
     TRAIL_BREAKEVEN_BUFFER_POINTS,
@@ -573,6 +575,7 @@ class TradingRewardConfig:
     target_bonus: float = 0.5  # extra reward for realized R >= target_rr
     target_3r_bonus: float = 0.5  # additional bonus for realized R >= 3
     extra_r_bonus: float = 0.25  # per R beyond target_rr, capped at 2 extra R
+    profit_lock_bonus: float = 0.0  # bonus only for a profitable, active trailing-stop exit
     early_stop_penalty: float = 1.0  # losing stop-out before min_hold_ticks
     min_hold_ticks: int = 10
     expectancy_weight: float = 1.0  # end-of-episode bonus on mean R (>= 3 trades)
@@ -604,6 +607,12 @@ def shape_trade_reward(event: dict[str, Any], config: TradingRewardConfig) -> fl
         reward -= config.premature_exit_penalty
     if event["reason"] == "take_profit":
         reward += config.take_profit_bonus
+    if (
+        event["reason"] == "trailing_stop"
+        and event.get("trail_active", False)
+        and pnl_r > 0.0
+    ):
+        reward += config.profit_lock_bonus
     if pnl_r >= config.target_rr:
         reward += config.target_bonus + config.extra_r_bonus * min(
             pnl_r - config.target_rr, 2.0
@@ -633,7 +642,7 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def __init__(
         self,
-        episodes: list[tuple[Any, Any]],
+        episodes: list[tuple[Any, ...]],
         *,
         engine_config: EngineConfig | None = None,
         reward_config: TradingRewardConfig | None = None,
@@ -641,12 +650,19 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         lock_until_sl_tp: bool = False,
         ema_trend_filter: bool = False,
         ema_min_sep_atr: float = 0.5,
+        observation_version: str = "legacy",
     ):
         super().__init__()
+        if observation_version not in {"legacy", "v2"}:
+            raise ValueError("observation_version must be 'legacy' or 'v2'")
         if not math.isfinite(ema_min_sep_atr) or ema_min_sep_atr < 0:
             raise ValueError("ema_min_sep_atr must be finite and non-negative")
-        self.episodes: list[tuple[np.ndarray, float | np.ndarray]] = []
-        for prices, atr in episodes:
+        self.episodes: list[tuple[np.ndarray, float | np.ndarray, np.ndarray]] = []
+        for episode in episodes:
+            if len(episode) not in {2, 3}:
+                raise ValueError("each episode must contain prices, ATR and optional market features")
+            prices, atr = episode[0], episode[1]
+            context = episode[2] if len(episode) == 3 else None
             series = np.asarray(prices, dtype=float)
             if series.ndim != 1 or len(series) < warmup_ticks + 2:
                 raise ValueError("each episode needs a 1-D price series longer than warmup")
@@ -658,10 +674,22 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
             if not np.all(np.isfinite(atr_values)) or np.any(atr_values <= 0):
                 raise ValueError("episode ATR must be finite and positive")
             episode_atr = float(atr_values) if atr_values.ndim == 0 else atr_values.copy()
-            self.episodes.append((series, episode_atr))
+            if context is None:
+                context_values = np.zeros(
+                    (len(series), len(MARKET_CONTEXT_FEATURE_NAMES)), dtype=np.float32
+                )
+            else:
+                context_values = np.asarray(context, dtype=np.float32)
+                if (
+                    context_values.shape != (len(series), len(MARKET_CONTEXT_FEATURE_NAMES))
+                    or not np.all(np.isfinite(context_values))
+                ):
+                    raise ValueError("episode market features must be finite and align with prices")
+            self.episodes.append((series, episode_atr, context_values))
         if not self.episodes:
             raise ValueError("at least one episode is required")
         self.engine_config = engine_config or EngineConfig()
+        self.observation_version = observation_version
         self.lock_until_sl_tp = lock_until_sl_tp
         self.ema_trend_filter = ema_trend_filter
         self.ema_min_sep_atr = ema_min_sep_atr
@@ -670,9 +698,12 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.reward_config = reward_config or TradingRewardConfig()
         self.warmup_ticks = int(warmup_ticks)
         self.action_space = spaces.Box(0.0, 1.0, shape=(4,), dtype=np.float32)
+        observation_size = (
+            OBSERVATION_SIZE_V2 if observation_version == "v2" else OBSERVATION_SIZE
+        ) + int(self.engine_config.confirmed_reversal_exit)
         self.observation_space = spaces.Box(
             -1e4, 1e4,
-            shape=(TRADING_OBSERVATION_SIZE + int(self.engine_config.confirmed_reversal_exit),),
+            shape=(observation_size,),
             dtype=np.float32,
         )
         self._engine = TradeEngine(self.engine_config)
@@ -705,19 +736,23 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         if index is None:
             index = int(self.np_random.integers(len(self.episodes)))
         self._episode_index = int(index)
-        self._prices, self._episode_atr = self.episodes[self._episode_index]
+        self._prices, self._episode_atr, self._episode_context = self.episodes[self._episode_index]
         self._atr = self._atr_at(0)
         self._tick = 0
         self._engine.reset()
         self._features.reset()
-        self._features.update(self._prices[0])
+        self._features.update(self._prices[0], self._episode_context[0])
         self._ema_90 = self._ema_300 = float(self._prices[0])
         self._episode_trades: list[float] = []
         self._done = False
         return self._observe(), {"episode_index": self._episode_index}
 
     def _observe(self) -> np.ndarray:
-        observation = self._features.observation(self._atr, self._engine)
+        observation = self._features.observation(
+            self._atr,
+            self._engine,
+            include_trail_active=self.observation_version == "v2",
+        )
         if self.engine_config.confirmed_reversal_exit:
             observation = np.append(observation, np.float32(self._engine.reversal_streak / 2))
         return observation
@@ -738,7 +773,7 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._tick += 1
         self._atr = self._atr_at(self._tick)
         price = float(self._prices[self._tick])
-        self._features.update(price)
+        self._features.update(price, self._episode_context[self._tick])
         if self.ema_trend_filter:
             prev_ema_90 = self._ema_90
             self._ema_90 += (price - self._ema_90) * 2.0 / 91

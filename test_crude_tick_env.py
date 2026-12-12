@@ -4,7 +4,34 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from crude_tick_env import CrudeTickEnv, OBSERVATION_FEATURES, prepare_tick_trades
+from crude_tick_env import CrudeTickEnv, CrudeTradingEnv, OBSERVATION_FEATURES, prepare_tick_trades
+from crude_tick_policy import (
+    FEATURE_NAMES_V2,
+    MARKET_CONTEXT_FEATURE_NAMES,
+    OBSERVATION_SIZE,
+    OBSERVATION_SIZE_V2,
+    futures_v2_engine_config,
+)
+
+
+def test_futures_v2_environment_uses_the_same_market_feature_contract():
+    prices = np.linspace(100.0, 110.0, 20)
+    atr = np.full(20, 2.0)
+    context = np.tile(np.arange(len(MARKET_CONTEXT_FEATURE_NAMES), dtype=np.float32), (20, 1))
+    env = CrudeTradingEnv(
+        [(prices, atr, context)],
+        engine_config=futures_v2_engine_config(),
+        warmup_ticks=2,
+        observation_version="v2",
+    )
+
+    observation, _ = env.reset(options={"episode_index": 0})
+
+    assert observation.shape == (OBSERVATION_SIZE_V2 + 1,)
+    assert len(FEATURE_NAMES_V2) == OBSERVATION_SIZE_V2
+    assert observation[OBSERVATION_SIZE : OBSERVATION_SIZE + len(MARKET_CONTEXT_FEATURE_NAMES)] == pytest.approx(
+        context[0]
+    )
 
 
 def _trade(path, *, entry=100.0, exit_price=None, atr=2.0):
