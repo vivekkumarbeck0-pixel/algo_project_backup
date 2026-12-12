@@ -114,8 +114,11 @@ class EngineConfig:
     trail_breakeven_buffer_points: float = TRAIL_BREAKEVEN_BUFFER_POINTS
     trailing_enabled: bool = True
     confirmed_reversal_exit: bool = False
+    reversal_confirmation_count: int = 2
 
     def __post_init__(self) -> None:
+        if type(self.reversal_confirmation_count) is not int or self.reversal_confirmation_count < 1:
+            raise ValueError("reversal_confirmation_count must be a positive integer")
         for name in (
             "slippage_points",
             "cost_points",
@@ -205,9 +208,7 @@ def load_futures_v2_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError(f"Invalid futures PPO v2 engine config: {exc}") from exc
     if engine_config.tp_rr_bounds[0] < 1.1 or engine_config.tp_rr_bounds[1] > 1.3:
         raise ValueError("futures PPO v2 target RR bounds must remain within 1.1-1.3")
-    if not engine_config.trailing_enabled:
-        raise ValueError("futures PPO v2 training must enable trailing stops")
-    if engine_config.trail_activation_r is None and engine_config.trail_activation_points <= 0:
+    if engine_config.trailing_enabled and engine_config.trail_activation_r is None and engine_config.trail_activation_points <= 0:
         raise ValueError("futures PPO v2 training needs a positive trailing activation threshold")
 
     reward = config.get("reward")
@@ -219,13 +220,18 @@ def load_futures_v2_config(path: str | Path | None = None) -> dict[str, Any]:
     return config
 
 
-def futures_v2_engine_config(path: str | Path | None = None) -> EngineConfig:
-    """Build the v2 engine config while leaving legacy defaults untouched."""
-    values = dict(load_futures_v2_config(path)["engine"])
+def engine_config_from_futures_v2_config(config: dict[str, Any]) -> EngineConfig:
+    """Build an engine from a validated v2 configuration."""
+    values = dict(config["engine"])
     for name in ("sl_atr_bounds", "tp_rr_bounds", "trailing_gap_r_bounds", "min_entry_momentum_atr"):
         if name in values:
             values[name] = tuple(values[name])
     return EngineConfig(**values)
+
+
+def futures_v2_engine_config(path: str | Path | None = None) -> EngineConfig:
+    """Build the v2 engine config while leaving legacy defaults untouched."""
+    return engine_config_from_futures_v2_config(load_futures_v2_config(path))
 
 
 def market_context_vector(
@@ -483,7 +489,7 @@ class TradeEngine:
                     self.reversal_streak += 1
                 else:
                     self.reversal_streak = 0
-                if self.reversal_streak >= 2:
+                if self.reversal_streak >= cfg.reversal_confirmation_count:
                     return [self._close(price, "policy_exit")]
             elif intent == -self.side:
                 return [self._close(price, "policy_exit")]

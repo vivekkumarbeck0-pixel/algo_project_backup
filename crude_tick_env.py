@@ -754,7 +754,10 @@ class CrudeTradingEnv(gym.Env[np.ndarray, np.ndarray]):
             include_trail_active=self.observation_version == "v2",
         )
         if self.engine_config.confirmed_reversal_exit:
-            observation = np.append(observation, np.float32(self._engine.reversal_streak / 2))
+            observation = np.append(
+                observation,
+                np.float32(self._engine.reversal_streak / self.engine_config.reversal_confirmation_count),
+            )
         return observation
 
     def _atr_at(self, index: int) -> float:

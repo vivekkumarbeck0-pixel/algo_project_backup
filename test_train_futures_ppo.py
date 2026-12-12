@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -557,6 +558,48 @@ def test_confirmed_reversal_requires_momentum():
 
 
 @pytest.mark.parametrize("side", [1, -1])
+def test_three_reversal_confirmations_reset_and_exit(side):
+    engine = TradeEngine(EngineConfig(
+        confirmed_reversal_exit=True, reversal_confirmation_count=3, trailing_enabled=False,
+    ))
+    entry = [1.0 if side == 1 else 0.0, 0, 1, 0]
+    opposite = [0.0 if side == 1 else 1.0, 0, 1, 0]
+    engine.step(100, 10, entry, momentum=(side, side))
+    for _ in range(2):
+        assert engine.step(100, 10, opposite, momentum=(-side, -side)) == []
+    assert engine.reversal_streak == 2
+    assert engine.step(100, 10, opposite, momentum=(side, side)) == []
+    assert engine.reversal_streak == 0
+    for _ in range(2):
+        assert engine.step(100, 10, opposite, momentum=(-side, -side)) == []
+    assert engine.step(100, 10, opposite, momentum=(-side, -side))[0]["reason"] == "policy_exit"
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_invalid_reversal_confirmation_count(value):
+    with pytest.raises(ValueError, match="positive integer"):
+        EngineConfig(reversal_confirmation_count=value)
+
+
+def test_three_confirmation_observation_and_old_config_default(tmp_path):
+    config = load_futures_v2_config()
+    del config["engine"]["reversal_confirmation_count"]
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert futures_v2_engine_config(path).reversal_confirmation_count == 2
+    config["engine"]["reversal_confirmation_count"] = 3
+    config["engine"]["trailing_enabled"] = False
+    path.write_text(json.dumps(config), encoding="utf-8")
+    engine_config = futures_v2_engine_config(path)
+    env = CrudeTradingEnv([([100, 101, 102, 103], 10)], engine_config=engine_config, warmup_ticks=1)
+    env.reset()
+    env._engine.reversal_streak = 2
+    observation = env._observe()
+    assert observation[-1] == pytest.approx(2 / 3)
+    assert env.observation_space.contains(observation)
+
+
+@pytest.mark.parametrize("side", [1, -1])
 @pytest.mark.parametrize(
     ("move", "reason"), [(15, "take_profit"), (-10, "stop_loss"), (2, "episode_end")]
 )
@@ -702,6 +745,7 @@ def test_pipeline_saves_separate_candidate_and_refuses_overwrite(monkeypatch, tm
         (tmp_path / "candidate_metadata.json").read_text(encoding="utf-8")
     )
     assert metadata["config_file"] == "candidate_config.json"
+    assert metadata["reversal_confirmation_count"] == 2
     with pytest.raises(FileExistsError):
         run(samples(), path, 100, 42, 0.2)
     experiment = run(
@@ -721,6 +765,35 @@ def test_pipeline_saves_separate_candidate_and_refuses_overwrite(monkeypatch, tm
         "take_profit_bonus": 0.5, "profit_lock_bonus": 0.1, "target_rr": 1.2,
     }
     assert "policy_exit" not in experiment["metrics"]["exit_reasons"]
+
+
+def test_training_saves_three_confirmation_contract(monkeypatch, tmp_path):
+    import sys
+
+    class Model:
+        def __init__(self, policy, env, verbose, seed, n_steps, batch_size):
+            assert env.engine_config.reversal_confirmation_count == 3
+            assert not env.engine_config.trailing_enabled
+            self.num_timesteps = 0
+
+        def learn(self, total_timesteps):
+            self.num_timesteps = total_timesteps
+
+        def predict(self, obs, deterministic):
+            return np.array([0.5, 0, 0, 0]), None
+
+        def save(self, path):
+            Path(path + ".zip").write_text("test", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "stable_baselines3", SimpleNamespace(PPO=Model))
+    config = load_futures_v2_config()
+    config["engine"].update(reversal_confirmation_count=3, trailing_enabled=False)
+    config_path = tmp_path / "custom.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    report = run(samples(), tmp_path / "three", 32, 42, 0.2, config_path=config_path)
+    metadata = json.loads((tmp_path / "three_metadata.json").read_text(encoding="utf-8"))
+    assert report["reversal_confirmation_count"] == metadata["reversal_confirmation_count"] == 3
+    assert report["policy_exit"] == "3_consecutive_opposite_signals_with_opposite_momentum"
 
 
 def test_csv_requires_expected_headers(tmp_path):

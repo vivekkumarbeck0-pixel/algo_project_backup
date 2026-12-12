@@ -44,7 +44,7 @@ from crude_tick_policy import (
     RollingFeatureScaler,
     TickFeatureBuilder,
     TradeEngine,
-    futures_v2_engine_config,
+    engine_config_from_futures_v2_config,
     load_futures_v2_config,
     market_context_vector,
     map_action,
@@ -679,11 +679,12 @@ class PaperRunner:
                 self._move_trigger.commit(ts, price)
                 self._samples_since_reset += 1
                 self._finish_sample_window()
+                self._update_ema_trend(price)
                 if self._samples_since_reset < self._warmup_samples:
                     return []
             else:
                 self.features.update(price)
-            self._update_ema_trend(price)
+                self._update_ema_trend(price)
 
         if not is_policy_sample:
             return []
@@ -694,7 +695,8 @@ class PaperRunner:
         )
         if self.engine.config.confirmed_reversal_exit:
             observation = np.append(
-                observation, np.float32(self.engine.reversal_streak / 2)
+                observation,
+                np.float32(self.engine.reversal_streak / self.engine.config.reversal_confirmation_count),
             )
         action = np.clip(np.asarray(self.policy(observation), dtype=np.float32).reshape(-1), 0.0, 1.0)
         intent = map_action(action)[0]
@@ -804,7 +806,10 @@ def default_model_path() -> Path:
     configured_path = os.getenv(MODEL_PATH_ENV, "").strip()
     if configured_path:
         return Path(configured_path).expanduser()
-    return Path(__file__).resolve().parent / "models" / "futures_ema_dec7_seed42.zip"
+    return (
+        Path(__file__).resolve().parent / "models" / "ppo_futures_v2"
+        / "futures_exit3_ema_notrail_seed123_v1.zip"
+    )
 
 
 def infer_observation_version(model_path: Path, requested: str = "auto") -> str:
@@ -832,13 +837,21 @@ def load_v2_model_config(model_path: Path) -> dict[str, Any]:
         metadata = json.load(handle)
     config_name = metadata.get("config_file")
     if config_name is None:
-        return load_futures_v2_config()
-    if not isinstance(config_name, str) or Path(config_name).name != config_name:
-        raise ValueError("v2 model metadata contains an invalid config_file")
-    config_path = model_path.with_name(config_name)
-    if not config_path.is_file():
-        raise FileNotFoundError(f"v2 model config not found at {config_path}")
-    return load_futures_v2_config(config_path)
+        config = load_futures_v2_config()
+    else:
+        if not isinstance(config_name, str) or Path(config_name).name != config_name:
+            raise ValueError("v2 model metadata contains an invalid config_file")
+        config_path = model_path.with_name(config_name)
+        if not config_path.is_file():
+            raise FileNotFoundError(f"v2 model config not found at {config_path}")
+        config = load_futures_v2_config(config_path)
+    count = engine_config_from_futures_v2_config(config).reversal_confirmation_count
+    metadata_count = metadata.get("reversal_confirmation_count")
+    if metadata_count is not None and (type(metadata_count) is not int or metadata_count != count):
+        raise ValueError("v2 model metadata reversal confirmation count does not match config")
+    if config_name is None and metadata_count is None and count != 2:
+        raise ValueError("v2 model without a saved config or confirmation metadata requires count 2")
+    return config
 
 
 def load_v2_scaler(model_path: Path, config: dict[str, Any] | None = None) -> RollingFeatureScaler:
@@ -878,6 +891,7 @@ def load_policy(
             "or point the runner at an existing model."
         )
     if version == "v2":
+        load_v2_model_config(model_path)
         metadata_path = model_path.with_name(model_path.stem + "_metadata.json")
         if not metadata_path.is_file():
             raise FileNotFoundError(f"v2 PPO metadata not found at {metadata_path}")
@@ -1108,7 +1122,7 @@ def run_live_forever(
                 load_policy(model_path),
                 ShadowLogWriter(LOG_DIR, sheet_sink=sink),
                 engine_config=(
-                    futures_v2_engine_config()
+                    engine_config_from_futures_v2_config(saved_config)
                     if version == "v2"
                     else EngineConfig(
                         0.0, 0.0, trailing_enabled=False, confirmed_reversal_exit=True
@@ -1209,7 +1223,7 @@ def run_once(args, model_path: Path) -> None:
     saved_config = load_v2_model_config(model_path) if version == "v2" else None
     scaler = load_v2_scaler(model_path, saved_config) if saved_config is not None else None
     if version == "v2":
-        engine_config = futures_v2_engine_config()
+        engine_config = engine_config_from_futures_v2_config(saved_config)
         if getattr(args, "slippage_points", None) is not None:
             engine_config = replace(engine_config, slippage_points=args.slippage_points)
         if getattr(args, "cost_points", None) is not None:

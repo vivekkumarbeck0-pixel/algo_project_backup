@@ -46,7 +46,8 @@ def make_per_tick_runner(*args, **kwargs):
 def test_default_model_path_and_environment_override(monkeypatch, tmp_path):
     monkeypatch.delenv("PPO_MODEL_PATH", raising=False)
     assert default_model_path() == (
-        Path(__file__).resolve().parent / "models" / "futures_ema_dec7_seed42.zip"
+        Path(__file__).resolve().parent / "models" / "ppo_futures_v2"
+        / "futures_exit3_ema_notrail_seed123_v1.zip"
     )
 
     override = tmp_path / "custom-model.zip"
@@ -54,9 +55,21 @@ def test_default_model_path_and_environment_override(monkeypatch, tmp_path):
     assert default_model_path() == override
 
 
-def test_default_model_accepts_its_twenty_feature_observation():
+def test_default_model_loads_its_config_scaler_and_v2_observation(monkeypatch):
+    from crude_ppo_paper_runner import EMA_MIN_SEP_ATR, infer_observation_version
+    from crude_tick_policy import engine_config_from_futures_v2_config
+
+    monkeypatch.delenv("PPO_MODEL_PATH", raising=False)
+    path = default_model_path()
+    assert infer_observation_version(path) == "v2"
+    config = load_v2_model_config(path)
+    engine = engine_config_from_futures_v2_config(config)
+    assert engine.reversal_confirmation_count == 3
+    assert not engine.trailing_enabled
+    assert EMA_MIN_SEP_ATR == 0.0
+    assert load_v2_scaler(path, config) is not None
     policy = load_policy(default_model_path())
-    action = policy(np.zeros(OBSERVATION_SIZE + 1, dtype=np.float32))
+    action = policy(np.zeros(OBSERVATION_SIZE_V2 + 1, dtype=np.float32))
     assert action.shape == (4,)
 
 
@@ -135,6 +148,38 @@ def test_v2_gap_resets_warmup_and_stale_poll_blocks_entries(tmp_path):
     assert runner._feed_stale_reset
     assert runner.on_tick(start + timedelta(seconds=10), 100.2) == []
     assert runner._samples_since_reset == 1 and not observations
+
+
+def test_v2_ema_updates_during_warmup_match_training(tmp_path):
+    config = _v2_runner_config(warmup_samples=4)
+    runner = PaperRunner(
+        lambda observation: np.asarray(HOLD_ACT),
+        ShadowLogWriter(tmp_path), fixed_atr=10,
+        engine_config=EngineConfig(confirmed_reversal_exit=True, trailing_enabled=False),
+        observation_version="v2", scaler=_seed_scaler(config), v2_config=config,
+    )
+    prices = [100.0, 101.0, 102.0, 101.0, 100.0, 99.0]
+    env = CrudeTradingEnv(
+        [(prices, 10)], engine_config=EngineConfig(
+            confirmed_reversal_exit=True, trailing_enabled=False,
+        ), warmup_ticks=3, ema_trend_filter=True, ema_min_sep_atr=0.0,
+    )
+    env.reset()
+    start = datetime(2026, 10, 26, 10, 0)
+    runner.on_tick(start, prices[0], volume=1, oi=1000)
+    assert runner._ema_90 == pytest.approx(env._ema_90)
+    for i, price in enumerate(prices[1:], 1):
+        env.step(np.asarray(HOLD_ACT, dtype=np.float32))
+        runner.on_tick(start + timedelta(seconds=i), price, volume=1, oi=1000)
+        assert runner._ema_90 == pytest.approx(env._ema_90)
+        assert runner._ema_300 == pytest.approx(env._ema_300)
+        for side in (-1, 1):
+            expected = (
+                side * (price - env._ema_90) > 0
+                and side * (env._ema_90 - env._ema_300) > 0
+                and side * (env._ema_90 - runner._previous_ema_90) > 0
+            )
+            assert runner._ema_trend_allows_entry(side, price, 10) == expected
 
 
 def test_v2_trail_active_state_is_reflected_in_paper_exit_logging(tmp_path):
@@ -218,6 +263,103 @@ def test_v2_runner_loads_the_model_specific_experiment_config(tmp_path):
 
     assert loaded["engine"]["tp_rr_bounds"] == [1.1, 1.1]
     assert loaded["engine"]["trail_activation_r"] is None
+
+
+def test_v2_model_config_checks_confirmation_metadata_and_supports_older_metadata(tmp_path):
+    model_path = tmp_path / "candidate.zip"
+    config = _v2_runner_config()
+    config["engine"].update(reversal_confirmation_count=3, trailing_enabled=False)
+    config_path = tmp_path / "candidate_config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    metadata_path = tmp_path / "candidate_metadata.json"
+    metadata = {"config_file": config_path.name}
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    assert load_v2_model_config(model_path)["engine"]["reversal_confirmation_count"] == 3
+    metadata["reversal_confirmation_count"] = 2
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="confirmation count does not match"):
+        load_v2_model_config(model_path)
+    metadata["reversal_confirmation_count"] = 3
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    assert load_v2_model_config(model_path)["engine"]["trailing_enabled"] is False
+
+
+def test_runner_observation_uses_configured_confirmation_count(tmp_path):
+    observations = []
+    runner = make_per_tick_runner(
+        lambda obs: observations.append(obs.copy()) or np.asarray(HOLD_ACT),
+        ShadowLogWriter(tmp_path), fixed_atr=10,
+        engine_config=EngineConfig(confirmed_reversal_exit=True, reversal_confirmation_count=3),
+    )
+    start = datetime(2026, 10, 26, 10, 0)
+    runner.on_tick(start, 100)
+    runner.engine.reversal_streak = 2
+    runner.on_tick(start + timedelta(seconds=1), 101)
+    assert observations[-1][-1] == pytest.approx(2 / 3)
+
+
+def test_run_once_uses_checkpoint_engine_config(monkeypatch, tmp_path):
+    import crude_ppo_paper_runner as module
+
+    model = tmp_path / "candidate.zip"
+    config = _v2_runner_config()
+    config["engine"].update(reversal_confirmation_count=3, trailing_enabled=False)
+    (tmp_path / "candidate_config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "candidate_metadata.json").write_text(
+        json.dumps({"config_file": "candidate_config.json"}), encoding="utf-8"
+    )
+    captured = []
+    monkeypatch.setattr(module, "load_v2_scaler", lambda *args: _seed_scaler(config))
+    monkeypatch.setattr(module, "load_policy", lambda *args: lambda obs: np.asarray(HOLD_ACT))
+    monkeypatch.setattr(module, "csv_ticks", lambda path: iter(()))
+    original_runner = module.PaperRunner
+    def create_runner(*args, **kwargs):
+        captured.append(kwargs["engine_config"])
+        return original_runner(*args, **kwargs)
+    monkeypatch.setattr(module, "PaperRunner", create_runner)
+    args = SimpleNamespace(
+        mode="v2", no_sheet=True, token=None, no_futures_recording=True,
+        log_dir=tmp_path, local_logs=False, atr=10.0, source="csv", ticks=tmp_path / "ticks.csv",
+    )
+    module.run_once(args, model)
+    assert captured[0].reversal_confirmation_count == 3
+    assert captured[0].trailing_enabled is False
+
+
+def test_background_runner_uses_checkpoint_engine_config(monkeypatch, tmp_path):
+    import threading
+    import crude_ppo_paper_runner as module
+
+    model = tmp_path / "candidate.zip"
+    config = _v2_runner_config()
+    config["engine"].update(reversal_confirmation_count=3, trailing_enabled=False)
+    (tmp_path / "candidate_config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "candidate_metadata.json").write_text(
+        json.dumps({
+            "schema_version": 2, "observation_version": "v2",
+            "config_file": "candidate_config.json",
+        }), encoding="utf-8"
+    )
+    captured = []
+    stop = threading.Event()
+    original_runner = module.PaperRunner
+    def create_runner(*args, **kwargs):
+        captured.append(kwargs["engine_config"])
+        return original_runner(*args, **kwargs)
+    def ticks(*args):
+        stop.set()
+        yield datetime(2026, 10, 26, 10, 0), 100.0
+    monkeypatch.setenv("ENABLE_PPO_FUTURES_RECORDING", "0")
+    monkeypatch.setattr(module, "PaperRunner", create_runner)
+    monkeypatch.setattr(module, "PpoSheetSink", lambda: None)
+    monkeypatch.setattr(module, "load_v2_scaler", lambda *args: _seed_scaler(config))
+    monkeypatch.setattr(module, "load_policy", lambda *args: lambda obs: np.asarray(HOLD_ACT))
+    monkeypatch.setattr(module, "resolve_front_month_token", lambda: "123")
+    monkeypatch.setattr(module, "seed_atr_from_history", lambda *args: False)
+    monkeypatch.setattr(module, "angel_ticks", ticks)
+    module.run_live_forever(model_path=model, stop_event=stop, retry_seconds=0)
+    assert captured[0].reversal_confirmation_count == 3
+    assert captured[0].trailing_enabled is False
 
 
 def test_runner_samples_every_ten_seconds_and_uses_ema_entry_filter(tmp_path):
@@ -513,16 +655,17 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
     rows = []
     policy_paths = []
     runner_configs = []
-    def recorder_factory(token):
+    def recorder_factory(token, **kwargs):
         class Store:
             def append(self, batch):
                 rows.extend(batch)
-        recorder = FuturesTickRecorder(token, Store())
+        recorder = FuturesTickRecorder(token, Store(), **kwargs)
         recorders.append(recorder)
         return recorder
 
     def ticks(*args):
         yield datetime(2026, 10, 26, 10, 0), 8050.0
+        yield datetime(2026, 10, 26, 10, 0, 30), 8050.0
         stop.set()
 
     real_runner = module.PaperRunner
@@ -552,6 +695,12 @@ def test_background_runner_wires_optional_futures_recording(monkeypatch, tmp_pat
     assert policy_paths == [default_model_path()]
     assert runner_configs[0]["sampling_seconds"] == 10
     assert runner_configs[0]["engine_config"].confirmed_reversal_exit
+    assert runner_configs[0]["engine_config"].reversal_confirmation_count == 3
+    assert not runner_configs[0]["engine_config"].trailing_enabled
+    assert runner_configs[0]["observation_version"] == "v2"
+    assert runner_configs[0]["scaler"] is not None
+    if enabled:
+        assert recorders[0].schema_version == 2
     assert "option_quote_source" not in runner_configs[0]
 
 

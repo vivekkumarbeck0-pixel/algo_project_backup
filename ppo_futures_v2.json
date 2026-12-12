@@ -28,6 +28,7 @@
     "trail_breakeven_buffer_points": 1.0,
     "trailing_enabled": true,
     "confirmed_reversal_exit": true,
+    "reversal_confirmation_count": 2,
     "cost_points": 0.5,
     "slippage_points": 0.25
   },

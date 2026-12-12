@@ -440,7 +440,13 @@ def run(
             "target_rr": list(engine_config.tp_rr_bounds),
             "trailing_gap_r": list(engine_config.trailing_gap_r_bounds),
         },
-        "policy_exit": "disabled" if lock_until_sl_tp else "two_consecutive_opposite_signals_with_opposite_momentum",
+        "policy_exit": (
+            "disabled" if lock_until_sl_tp else
+            "two_consecutive_opposite_signals_with_opposite_momentum"
+            if engine_config.reversal_confirmation_count == 2 else
+            f"{engine_config.reversal_confirmation_count}_consecutive_opposite_signals_with_opposite_momentum"
+        ),
+        "reversal_confirmation_count": engine_config.reversal_confirmation_count,
         "lock_until_sl_tp": lock_until_sl_tp,
         "ema_trend_filter": ema_trend_filter,
         "ema_min_sep_atr": ema_min_sep_atr,
@@ -479,6 +485,7 @@ def run(
                 "scaler_file": scaler_path.name,
                 "config_file": config_output_path.name,
                 "training_report": report_path.name,
+                "reversal_confirmation_count": engine_config.reversal_confirmation_count,
             },
             indent=2,
         ),

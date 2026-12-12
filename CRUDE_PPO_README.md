@@ -29,8 +29,8 @@ At startup the runner waits two seconds before requesting ATR history. An
 Angel One `exceeding access rate` error is retried up to three total attempts,
 with waits of three and six seconds. If history still cannot be loaded, live
 warm-up and the existing periodic history retries continue.
-The default legacy paper model retains its fixed hard stop and has trailing
-disabled. A versioned v2 model enables the learned trailing gap and hard
+The default v2 paper candidate retains its initial hard stop with trailing
+disabled. Other v2 models can enable the learned trailing gap and hard
 ratchet; both modes remain paper-only and place no broker orders.
 
 The shared tick engine requires signed momentum of at least 0.05 ATR over
@@ -40,12 +40,13 @@ and tick trading environment. This relaxation changes entry behavior, not the
 saved model's action probabilities; retrain and evaluate separately before
 replacing a model, and compare trade counts and net results by direction.
 
-The paper runner loads `models/futures_ema_dec7_seed42.zip` by default;
-`PPO_MODEL_PATH` can select another model. Legacy inference samples every 10
+The paper runner loads `models/ppo_futures_v2/futures_exit3_ema_notrail_seed123_v1.zip`
+by default; `PPO_MODEL_PATH` can select another model, including the previous
+`models/futures_ema_dec7_seed42.zip`. Legacy inference samples every 10
 seconds; v2 uses its minimum/maximum move-sampling settings. Both enable the
-EMA trend filter with zero minimum EMA separation in ATR units and exit after
-two consecutive opposite policy signals with momentum supporting the opposite
-direction. LONG and SHORT positions are simulated
+EMA trend filter with zero minimum EMA separation in ATR units. The default v2
+candidate exits after three consecutive opposite policy signals with momentum
+supporting the opposite direction; legacy models retain two. LONG and SHORT positions are simulated
 directly in the crude futures contract: entry, exit, stop, target, and PnL all
 use futures prices. The paper calculation uses Rs 100 per futures point and a
 fixed Rs 50 charge per completed legacy trade. V2 uses configured per-fill
@@ -53,6 +54,11 @@ slippage and a Rs 50 cost in the engine, without subtracting that cost twice.
 It does not resolve option contracts,
 read option quotes, or place broker orders. Daily trade and loss limits remain
 active.
+
+V2 updates the EMA filter from the first valid sampled price, including during
+warm-up. Paper and replay still differ in sampling, feed-gap resets, episode
+boundaries, raw-tick protective checks and daily limits; matching the filter
+does not make their results identical.
 
 The selected futures model and holdout report use sampled crude futures prices,
 not option-premium paths. The replay is experimental and does not guarantee
@@ -108,17 +114,23 @@ count, wins, net points/R by direction, and max drawdown in points.
 The v2 futures training environment uses 0.8-1.8 ATR initial risk and a
 1.1-1.3 risk/reward target. PPO observes ATR-relative 10-second/sample OHLC,
 volume, OI and OI-change features, plus the active trailing gap and whether the
-trail is armed. The trail arms after 0.75R, then ratchets only in the
+trail is armed. By default the trail arms after 0.75R, then ratchets only in the
 protective direction; raw valid ticks continue to check open-position stops
-even when inference is blocked. Stale gaps reset feature warm-up and pause new
+even when inference is blocked. Setting `engine.trailing_enabled` to false
+also disables policy-based stop tightening; the initial stop and target remain
+active. Stale gaps reset feature warm-up and pause new
 entries. Price jumps above the configured 3.5 ATR guard are logged, flagged and
 excluded from training; they do not bypass open-position stop checks. Features
 are normalized using only the preceding rolling window, and the saved scaler is
 required by the v2 runner. Rewards use net R after configured costs and
 per-fill slippage. Exact settings are in the versioned JSON and holdout report.
 
-For a policy exit, two consecutive opposite signals must each
-also pass the existing momentum thresholds in the opposite direction. A
+For a policy exit, `engine.reversal_confirmation_count` consecutive opposite
+signals must each also pass the existing momentum thresholds in the opposite
+direction. It defaults to 2, including for older configs without the field.
+Set it in an isolated config for new experiments; checkpoint metadata and its
+saved config bind the count to the model. The paper runner uses that saved
+config and scales the pending-reversal observation by the same count. A
 non-confirming sample resets the count; stop-loss, take-profit and episode-end
 exits remain active. The optional `--ema-trend-filter` additionally requires
 price and 90/300-tick EMAs to align with a new entry, the 90-tick EMA to move
@@ -137,9 +149,8 @@ training days provide more varied regimes.
 
 The old sample tab and old model checkpoints remain unchanged. The v2 runner
 selects the schema from the model metadata and refuses to start if the matching
-v2 scaler/observation contract is missing or incompatible. To use a candidate,
-point `PPO_MODEL_PATH` or `--model` at its versioned checkpoint; the default
-legacy model remains unchanged until a v2 model is explicitly selected.
+v2 scaler/observation contract is missing or incompatible. To select a different
+candidate, point `PPO_MODEL_PATH` or `--model` at its versioned checkpoint.
 
 To compare this setup against the most recent candidate, keep the same seed,
 timesteps, and chronological holdout split while using a fresh model path:
